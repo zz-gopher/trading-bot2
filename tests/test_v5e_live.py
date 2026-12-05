@@ -378,16 +378,30 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             assert it_sp4 is not None
             self.assertAlmostEqual(it_sp4.price, 0.61)
             self.assertAlmostEqual(it_sp4.edge_c, 9.0, places=4)
-            # 3) 2c spread (60/62c) with p_up=0.645 (bid1 edge 4.5c >= 4c, improved edge 3.5c < 4c) -> falls back to 60c!
-            it_fb, n_fb = evaluate_v5e_entry(
+            # 3) 2c spread (60/62c) with p_up=0.645 (bid1 edge 4.5c, improved edge 3.5c >= 3.0c) -> improves +1c to 61c!
+            it_i3, n_i3 = evaluate_v5e_entry(
                 cfg, ctx_btc, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
                 unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.645,
             )
-            self.assertIsNotNone(it_fb, n_fb)
-            assert it_fb is not None
-            self.assertAlmostEqual(it_fb.price, 0.60)
-            self.assertAlmostEqual(it_fb.edge_c, 4.5, places=4)
+            self.assertIsNotNone(it_i3, n_i3)
+            assert it_i3 is not None
+            self.assertAlmostEqual(it_i3.price, 0.61)
+            self.assertAlmostEqual(it_i3.edge_c, 3.5, places=4)
+            # 3b) 2c spread (60/62c) with p_up=0.635 (bid1 edge 3.5c < 4c, improved edge 2.5c < 3c) -> BLOCKED!
+            it_blk, _ = evaluate_v5e_entry(
+                cfg, ctx_btc, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.635,
+            )
+            self.assertIsNone(it_blk)
+            # 3c) 1c spread (60/61c) with p_up=0.635 (edge 3.5c < 4c) -> STILL BLOCKED (1c spread keeps >=4c)!
+            it_sp1_blk, _ = evaluate_v5e_entry(
+                cfg, ctx_sp1, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.635,
+            )
+            self.assertIsNone(it_sp1_blk)
             # 4) 2c spread at MAX_PRICE boundary (95/97c) with p_up=0.995 -> px_imp=96c > 95c -> falls back to 95c!
             ctx_cap = _make_ctx(now_ms=now_ms, spot_mid=50_250.0, up_bid=0.95, up_ask=0.97)
             it_cap, n_cap = evaluate_v5e_entry(

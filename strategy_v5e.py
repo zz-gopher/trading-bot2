@@ -3,7 +3,7 @@
 100% EXACT 1:1 STRATEGY PARITY WITH `model_vs_book_lab/shadow_lab.py` (`v5_e_xex_adapt`):
 - Allowed TFs: strictly `15m` ONLY (`BTC-15M`, `ETH-15M`, `BNB-15M`).
 - Pricing brain: 0-parameter `p_xex_lead` (`quick_xex_lead_prob`).
-- Entry: mild `+1c` top-of-book improve ONLY when `spread >= 2c` (`px = bid1 + 1c <= ask1 - 1c` and post-improve `edge >= 4.0c`; otherwise pure Bid1 `0-improve`), `price in [0.50, 0.95]`, `edge >= 4.0c`, `spread in [0.5c, 15c]`,
+- Entry: mild `+1c` top-of-book improve when `spread >= 2c` (`px = bid1 + 1c <= ask1 - 1c` and post-improve `edge >= 3.0c`; `1c` spread or fallback stays pure Bid1 with `edge >= 4.0c`), `price in [0.50, 0.95]`, `spread in [0.5c, 15c]`,
   `elapsed_s >= 5.0s`, `xex_lead_bps * side_sign >= -1.0bp`.
 - Fail-Closed Pre-Trade Physical Shield (ANY missing/NaN/out-of-range value strictly blocks placement):
   * `left_s >= 300.0s`
@@ -43,9 +43,10 @@ ALLOWED_TFS: frozenset[str] = frozenset({"15m"})
 
 MIN_PRICE = 0.50
 MAX_PRICE = 0.95
-MIN_EDGE_C = 4.0
+MIN_EDGE_C = 4.0            # 纯买一（1¢点差/回退）开单优势门槛
 IMPROVE_MIN_SPREAD = 0.02   # 仅盘口价差 >= 2¢ 时允许温和垫 +1¢ 抢买一队首
 IMPROVE_STEP_PX = 0.01      # 最多垫 +1¢，且严格 <= ask1 - 1¢ (100% Post-Only)
+IMPROVE_MIN_EDGE_C = 3.0    # 垫 +1¢ 抢买一后的最低优势底线（原买一>=4¢ → 垫后仍>=3¢）
 MIN_SPREAD = 0.005
 MAX_SPREAD = 0.15
 MIN_ELAPSED_S = 5.0
@@ -445,27 +446,33 @@ def evaluate_v5e_entry(
 
     chosen_s = 0
     chosen_tuple: tuple[float, float, float, float, float, float, float] | None = None
-    best_e = MIN_EDGE_C
+    best_e = -1e9
     reject_notes: list[str] = []
 
     for s, (sb, sa, sm, l1d) in side_books.items():
         p_side = p_up if s > 0 else (1.0 - p_up)
-        # 温和垫价：仅当盘口价差 >= 2¢ 时优先尝试 bid1 + 1¢ 抢买一队首
-        # （严格 <= ask1 - 1¢ 保证 100% Post-Only，且垫完后仍满足 edge >= 4.0¢；不满足则回退纯买一）
+        # 温和垫价：
+        # - 1¢ 窄盘口：挂纯买一，要求 edge >= MIN_EDGE_C (4.0¢)
+        # - >= 2¢ 宽盘口：若垫 +1¢ 后仍满足 edge >= IMPROVE_MIN_EDGE_C (3.0¢) 且严格 <= ask1 - 1¢，
+        #   则挂 bid1 + 1¢ 抢队首（等价于原买一>=4¢全部抢买一、抢完仍保底>=3¢）；否则回退纯买一 (>=4¢)
         px = sb
+        req_edge = MIN_EDGE_C
         if (sa - sb) >= IMPROVE_MIN_SPREAD - 1e-6:
             px_imp = round(sb + IMPROVE_STEP_PX, 4)
             if (
                 px_imp <= sa - 0.01 + 1e-6
                 and MIN_PRICE <= px_imp <= MAX_PRICE
-                and (p_side - px_imp) * 100.0 >= MIN_EDGE_C
+                and (p_side - px_imp) * 100.0 >= IMPROVE_MIN_EDGE_C
             ):
                 px = px_imp
+                req_edge = IMPROVE_MIN_EDGE_C
         if not (MIN_PRICE <= px <= MAX_PRICE):
             continue
         edge_c = (p_side - px) * 100.0
-        if edge_c < best_e:
-            reject_notes.append(f"{'UP' if s>0 else 'DN'} edge={edge_c:+.1f}¢<{MIN_EDGE_C:.0f}¢")
+        if edge_c < req_edge:
+            reject_notes.append(f"{'UP' if s>0 else 'DN'} edge={edge_c:+.1f}¢<{req_edge:.0f}¢")
+            continue
+        if edge_c <= best_e:
             continue
         if ctx.xex_lead_bps is not None and ctx.xex_lead_bps * s < ENTRY_XEX_MIN_BPS:
             reject_notes.append(f"{'UP' if s>0 else 'DN'} xex逆向({ctx.xex_lead_bps*s:+.2f}bp)")
