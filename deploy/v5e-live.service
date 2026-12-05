@@ -1,0 +1,20 @@
+[Unit]
+Description=Predict.fun V5-E Live Micro-Trader (v5_e_xex_adapt)
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__WORKDIR__
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__WORKDIR__/.venv/bin/python -u __WORKDIR__/bot.py
+KillSignal=SIGTERM
+TimeoutStopSec=25
+# Restart ONLY on crash (non-zero exit). Exit 0 (including -$50 hard stop-loss lock) NEVER auto-restarts!
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

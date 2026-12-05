@@ -1,0 +1,1490 @@
+"""Comprehensive Offline Unit, Parity, Risk-Cage, Live-Reconcile & Console Security Tests for V5-E Live."""
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import math
+import random
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from bot import V5ELiveBot, WindowState
+from config import ALL_SPECS, Config
+from console import WebConsoleServer
+from feeds import OrderBook
+from ledger import Ledger, clear_stop_loss_lock, read_stop_loss_lock
+from predict_client import (
+    ApiError,
+    MarketMeta,
+    OrderRejected,
+    compute_buy_shares,
+    limit_order_amounts,
+    order_expiry,
+)
+from pricing_v5e import (
+    build_vol_shape,
+    compute_iv_ratio,
+    compute_multiscale_vol,
+    compute_sigma_har,
+    quick_xex_lead_prob,
+)
+from strategy_v5e import (
+    STRATEGY_ID,
+    L1PullState,
+    MarketContext,
+    check_v5e_physics_shield,
+    compute_v5e_p_up,
+    evaluate_v5e_cancel,
+    evaluate_v5e_entry,
+)
+
+
+def _make_cfg(tmp: Path, extra: dict[str, str] | None = None) -> Config:
+    env = {
+        "MODE": "paper",
+        "LIVE_TRADING_ALLOWED": "false",
+        "DATA_DIR": str(tmp / "data"),
+        "WEB_CONSOLE_ENABLED": "false",
+    }
+    if extra:
+        env.update(extra)
+    return Config.from_mapping(env, base_dir=tmp)
+
+
+def _make_ctx(
+    *,
+    spec_key: str = "BTC-15M",
+    slug: str = "btc-updown-15m-1700000100",
+    asset: str = "BTC",
+    symbol: str = "BTCUSDT",
+    tf: str = "15m",
+    start_ms: int = 1_700_000_100_000,
+    end_ms: int = 1_700_001_000_000,
+    now_ms: int = 1_700_000_300_000,
+    line: float = 50_000.0,
+    spot_mid: float = 50_080.0,
+    sigma_har: float = 0.55,
+    deribit_iv: float | None = 0.60,
+    deribit_regime_ratio: float | None = 1.0,
+    vol_shape_ratio: float = 1.0,
+    xex_lead_bps: float | None = 1.5,
+    perp_lead_bps: float = 0.5,
+    perp_obi_5: float | None = 0.2,
+    perp_ofi_5s: float | None = 0.1,
+    spot_ofi_5s: float | None = 0.1,
+    mom_3s_bps: float | None = 0.4,
+    mom_10s_bps: float | None = 0.8,
+    up_bid: float = 0.60,
+    up_ask: float = 0.62,
+    up_bid_sz: float = 100.0,
+    up_ask_sz: float = 100.0,
+    l1_state: L1PullState | None = None,
+) -> MarketContext:
+    bk = OrderBook(
+        market_id="m1",
+        up_bids=((up_bid, up_bid_sz),),
+        up_asks=((up_ask, up_ask_sz),),
+        fetched_ms=now_ms,
+        source="ws",
+    )
+    st = l1_state if l1_state is not None else L1PullState()
+    if l1_state is None:
+        st.update(bk, now_ms)
+    return MarketContext(
+        spec_key=spec_key,
+        slug=slug,
+        asset=asset,
+        symbol=symbol,
+        tf=tf,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        line=line,
+        spot_mid=spot_mid,
+        spot_recv_ms=now_ms,
+        sigma_har=sigma_har,
+        deribit_iv=deribit_iv,
+        deribit_regime_ratio=deribit_regime_ratio,
+        vol_shape_ratio=vol_shape_ratio,
+        xex_lead_bps=xex_lead_bps,
+        okx_lead_bps=xex_lead_bps,
+        bybit_lead_bps=xex_lead_bps,
+        perp_lead_bps=perp_lead_bps,
+        perp_obi_5=perp_obi_5,
+        perp_ofi_5s=perp_ofi_5s,
+        spot_ofi_5s=spot_ofi_5s,
+        mom_3s_bps=mom_3s_bps,
+        mom_10s_bps=mom_10s_bps,
+        book=bk,
+        l1_state=st,
+    )
+
+
+class TestConfigAndSizing(unittest.TestCase):
+    def test_config_fail_closed_and_15m_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            cfg = _make_cfg(p)
+            self.assertFalse(cfg.is_live)
+            self.assertEqual(cfg.markets, ("BTC-15M", "ETH-15M", "BNB-15M"))
+            self.assertAlmostEqual(cfg.limit_for("BTC").order_usd, 1.50)
+            self.assertEqual(cfg.limit_for("BTC").max_fills, 2)
+            self.assertAlmostEqual(cfg.limit_for("ETH").order_usd, 1.02)
+            self.assertAlmostEqual(cfg.limit_for("BNB").order_usd, 1.02)
+            self.assertAlmostEqual(cfg.max_slot_risk_usd, 7.20)
+            self.assertAlmostEqual(cfg.max_total_loss_usd, 50.00)
+
+            # Reject 5m markets permanently
+            with self.assertRaises(ValueError):
+                _make_cfg(p, {"MARKETS": "BTC-5M,BTC-15M"})
+
+            # Fail-closed: MODE=live without LIVE_TRADING_ALLOWED=true must fail!
+            with self.assertRaises(ValueError):
+                _make_cfg(p, {"MODE": "live", "LIVE_TRADING_ALLOWED": "false", "PREDICT_API_KEY": "k", "PREDICT_PRIVATE_KEY": "0x" + "11" * 32})
+
+            # Secrets never appear in repr(cfg)
+            cfg_sec = _make_cfg(p, {
+                "PREDICT_API_KEY": "SUPER_SECRET_API_KEY",
+                "PREDICT_PRIVATE_KEY": "0x" + "ab" * 32,
+                "WEB_CONTROL_KEY": "MY_CONTROL_SECRET",
+                "WEB_TOKEN": "MY_SECRET_TOKEN",
+            })
+            r = repr(cfg_sec)
+            for s in ("SUPER_SECRET_API_KEY", "ababab", "MY_CONTROL_SECRET", "MY_SECRET_TOKEN"):
+                self.assertNotIn(s, r)
+
+    def test_buy_shares_quantization_never_under_min_usd(self) -> None:
+        """Across ALL valid V5-E cent ticks [50c..95c], 5-sig-digit rounding MUST satisfy >= max($1, target_usd)."""
+        for target_usd in (1.00, 1.02, 1.50):
+            for cents in range(50, 96):
+                px = cents / 100.0
+                sh = compute_buy_shares(px, target_usd)
+                amt = limit_order_amounts(True, px, sh)
+                notional = amt["notional"] / 1e18
+                self.assertGreaterEqual(notional, max(1.00, target_usd) - 1e-9, f"px={px} target={target_usd}")
+                self.assertLessEqual(notional, target_usd + 0.015, f"excessive rounding px={px} target={target_usd}")
+
+    def test_tightened_order_expiry(self) -> None:
+        now_ms = 1_700_000_000_000
+        # Far from end: end + 60s
+        end_far = now_ms + 600_000
+        self.assertEqual(order_expiry(end_far, now_ms), end_far // 1000 + 60)
+        # Near end (<75s left): floored at now + 135s (Predict hard min is 120s)
+        end_near = now_ms + 30_000
+        self.assertEqual(order_expiry(end_near, now_ms), now_ms // 1000 + 135)
+
+
+class TestShadowParityAndShields(unittest.TestCase):
+    def test_bit_for_bit_parity_with_model_vs_book_lab(self) -> None:
+        """Verify < 1e-12 exact parity against local `model_vs_book_lab/models_lab.py` when present."""
+        lab_dir = ROOT.parent / "model_vs_book_lab"
+        if not (lab_dir / "models_lab.py").exists():
+            # Self-contained golden vector parity check when deployed standalone on AWS!
+            p = quick_xex_lead_prob(
+                spot_mid=50_080.0, line=50_000.0, left_s=600.0, sigma_har=0.55,
+                deribit_iv=0.60, deribit_regime_ratio=1.0, vol_shape_ratio=1.05,
+                xex_lead_bps=1.8, perp_lead_bps=0.7, perp_obi_5=0.25, perp_ofi_5s=0.15,
+                spot_ofi_5s=0.10, mom_10s_bps=1.2,
+            )
+            self.assertIsNotNone(p)
+            assert p is not None
+            self.assertTrue(0.55 < p < 0.70)
+            return
+
+        sys.path.insert(0, str(lab_dir))
+        try:
+            import models_lab as ref_models
+            import shadow_lab as ref_shadow
+        finally:
+            sys.path.remove(str(lab_dir))
+
+        rng = random.Random(20261205)
+        for i in range(200):
+            spot = rng.uniform(300.0, 100_000.0)
+            line = spot * math.exp(rng.uniform(-0.008, 0.008))
+            left_s = rng.uniform(5.0, 895.0)
+            sig_har = rng.uniform(0.06, 1.80)
+            d_iv = rng.uniform(0.10, 1.60) if (i % 3 != 0) else None
+            d_reg = rng.uniform(0.60, 1.80) if (i % 4 != 0) else None
+            vsr = rng.uniform(0.60, 1.60)
+            xex = rng.uniform(-6.0, 6.0) if (i % 5 != 0) else None
+            plead = rng.uniform(-5.0, 5.0)
+            pobi = rng.uniform(-1.0, 1.0)
+            pofi = rng.uniform(-1.0, 1.0)
+            sofi = rng.uniform(-1.0, 1.0)
+            mom10 = rng.uniform(-10.0, 10.0)
+
+            kw = dict(
+                spot_mid=spot, line=line, left_s=left_s, sigma_har=sig_har,
+                deribit_iv=d_iv, deribit_regime_ratio=d_reg, vol_shape_ratio=vsr,
+                xex_lead_bps=xex, perp_lead_bps=plead, perp_obi_5=pobi,
+                perp_ofi_5s=pofi, spot_ofi_5s=sofi, mom_10s_bps=mom10,
+            )
+            p_live = quick_xex_lead_prob(**kw)
+            p_ref = ref_models.quick_xex_lead_prob(**kw)
+            self.assertEqual(p_live is None, p_ref is None)
+            if p_live is not None and p_ref is not None:
+                self.assertLess(abs(p_live - p_ref), 1e-12)
+
+            r_live = compute_iv_ratio(sigma_har=sig_har, deribit_iv=d_iv, deribit_regime_ratio=d_reg, vol_shape_ratio=vsr)
+            r_ref = ref_models.compute_iv_ratio(sigma_har=sig_har, deribit_iv=d_iv, deribit_regime_ratio=d_reg, vol_shape_ratio=vsr)
+            self.assertEqual(r_live is None, r_ref is None)
+            if r_live is not None and r_ref is not None:
+                self.assertLess(abs(r_live - r_ref), 1e-12)
+
+        # Verify V5-E shield constants match shadow_lab.py identically
+        self.assertEqual(ref_shadow.ShadowMakerEngine.V5_MAX_L1_PULL, 0.25)
+        self.assertEqual(ref_shadow.ShadowMakerEngine.V5_ADAPT_MAX_SIGMA_HAR, 1.50)
+        self.assertEqual(ref_shadow.ShadowMakerEngine.V5_MAX_IV_RATIO, 1.35)
+        self.assertEqual(ref_shadow.ShadowMakerEngine.V5_MIN_LEFT_S_15M, 300.0)
+        self.assertEqual(ref_shadow.ShadowMakerEngine.POST_CANCEL_BLIND_LOCK_MS, 2_000)
+        self.assertEqual(ref_shadow.ShadowMakerEngine.POST_CANCEL_COOLDOWN_MS, 3_000)
+        self.assertEqual(ref_shadow.ShadowMakerEngine.POST_FILL_COOLDOWN_MS, 4_000)
+
+    def test_fail_closed_physical_shields(self) -> None:
+        now_ms = 1_700_000_300_000
+        # Valid context passes
+        ctx_ok = _make_ctx(now_ms=now_ms)
+        self.assertTrue(check_v5e_physics_shield(ctx_ok, 1, 600.0).passed)
+
+        # 1) left_s < 300s blocked
+        self.assertFalse(check_v5e_physics_shield(ctx_ok, 1, 299.9).passed)
+        # 2) sigma_har > 1.50 blocked, NaN blocked
+        self.assertFalse(check_v5e_physics_shield(_make_ctx(now_ms=now_ms, sigma_har=1.51), 1, 600.0).passed)
+        self.assertFalse(check_v5e_physics_shield(_make_ctx(now_ms=now_ms, sigma_har=float("nan")), 1, 600.0).passed)
+        # 3) Missing Deribit IV & missing regime ratio -> Fail-Closed!
+        self.assertFalse(check_v5e_physics_shield(_make_ctx(now_ms=now_ms, deribit_iv=None, deribit_regime_ratio=None), 1, 600.0).passed)
+        # 4) iv_ratio > 1.35 blocked
+        self.assertFalse(check_v5e_physics_shield(_make_ctx(now_ms=now_ms, sigma_har=0.50, deribit_iv=0.70), 1, 600.0).passed)
+        # 5) L1 depth missing (uninitialized L1PullState) -> Fail-Closed!
+        self.assertFalse(check_v5e_physics_shield(_make_ctx(now_ms=now_ms, l1_state=L1PullState()), 1, 600.0).passed)
+        # 6) L1 pull > 25% blocked
+        st = L1PullState()
+        st.update(OrderBook("m1", ((0.60, 100.0),), ((0.62, 100.0),), now_ms - 400, "ws"), now_ms - 400)
+        ctx_pull = _make_ctx(now_ms=now_ms, up_bid=0.60, up_bid_sz=70.0, l1_state=st)
+        st.update(ctx_pull.book, now_ms)  # type: ignore[arg-type]
+        sh = check_v5e_physics_shield(ctx_pull, 1, 600.0)
+        self.assertFalse(sh.passed)
+        self.assertAlmostEqual(sh.l1_pull or 0.0, 0.30, places=3)
+
+    def test_exact_cancel_shields_and_15s_ttl(self) -> None:
+        now_ms = 1_700_000_300_000
+        ctx = _make_ctx(now_ms=now_ms, up_bid=0.60, up_ask=0.62, spot_mid=50_150.0)
+        p_up = compute_v5e_p_up(ctx, now_ms)
+        assert p_up is not None and p_up > 0.65
+        base_order = {
+            "slug": ctx.slug,
+            "side": "up",
+            "price": 0.60,
+            "created_ms": now_ms - 5_000,
+            "model_p_at_place": p_up,
+        }
+        # Calm book -> no cancel
+        self.assertIsNone(evaluate_v5e_cancel(base_order, ctx, now_ms, p_up, is_book_event=True))
+        # Exact 15s TTL triggers
+        old_ord = {**base_order, "created_ms": now_ms - 15_000}
+        sig = evaluate_v5e_cancel(old_ord, ctx, now_ms, p_up, is_book_event=False)
+        self.assertIsNotNone(sig)
+        assert sig is not None
+        self.assertEqual(sig.source, "ttl")
+        # xex <= -1.2bp triggers
+        sig = evaluate_v5e_cancel(base_order, _make_ctx(now_ms=now_ms, xex_lead_bps=-1.25), now_ms, p_up, is_book_event=False)
+        self.assertIsNotNone(sig)
+        assert sig is not None
+        self.assertEqual(sig.source, "xex_shield")
+        # perp <= -1.5bp triggers
+        sig = evaluate_v5e_cancel(base_order, _make_ctx(now_ms=now_ms, perp_lead_bps=-1.6), now_ms, p_up, is_book_event=False)
+        self.assertIsNotNone(sig)
+        assert sig is not None
+        self.assertEqual(sig.source, "perp_shield")
+        # perp obi + ofi double-flip triggers
+        sig = evaluate_v5e_cancel(base_order, _make_ctx(now_ms=now_ms, perp_obi_5=-0.55, perp_ofi_5s=-0.40), now_ms, p_up, is_book_event=False)
+        self.assertIsNotNone(sig)
+        assert sig is not None
+        self.assertEqual(sig.source, "perp_shield")
+        # mom3 <= -2.0 triggers
+        sig = evaluate_v5e_cancel(base_order, _make_ctx(now_ms=now_ms, mom_3s_bps=-2.1), now_ms, p_up, is_book_event=False)
+        self.assertIsNotNone(sig)
+        assert sig is not None
+        self.assertEqual(sig.source, "spot_shield")
+        # dp <= -1.8c triggers
+        sig = evaluate_v5e_cancel(base_order, ctx, now_ms, p_up - 0.019, is_book_event=False)
+        self.assertIsNotNone(sig)
+        assert sig is not None
+        self.assertEqual(sig.source, "spot_shield")
+        # edge < 1.2c triggers
+        sig = evaluate_v5e_cancel({**base_order, "model_p_at_place": 0.615}, ctx, now_ms, 0.611, is_book_event=False)
+        self.assertIsNotNone(sig)
+        assert sig is not None
+        self.assertEqual(sig.source, "edge_decay")
+        # drift >= 2c triggers ONLY on is_book_event=True
+        ctx_drift = _make_ctx(now_ms=now_ms, up_bid=0.62, up_ask=0.64, spot_mid=50_150.0)
+        self.assertIsNone(evaluate_v5e_cancel(base_order, ctx_drift, now_ms, p_up, is_book_event=False))
+        sig_d = evaluate_v5e_cancel(base_order, ctx_drift, now_ms, p_up, is_book_event=True)
+        self.assertIsNotNone(sig_d)
+        assert sig_d is not None
+        self.assertEqual(sig_d.source, "drift")
+
+
+class TestRiskCageAndStopLoss(unittest.TestCase):
+    def test_scheme_c_slot_cap_and_worst_case_50u_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            now_ms = 1_700_000_300_000
+            # Build strong UP edge > 4c
+            ctx_btc = _make_ctx(now_ms=now_ms, spot_mid=50_250.0, up_bid=0.60, up_ask=0.62)
+            intent, note = evaluate_v5e_entry(
+                cfg, ctx_btc, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0,
+            )
+            self.assertIsNotNone(intent, note)
+            assert intent is not None
+            self.assertEqual(intent.side, "up")
+            self.assertAlmostEqual(intent.price, 0.60)
+            self.assertGreaterEqual(intent.notional_u, 1.50 - 1e-6)
+            self.assertLessEqual(intent.notional_u, 1.52)
+
+            # 2 fills reached -> blocked!
+            it2, n2 = evaluate_v5e_entry(
+                cfg, ctx_btc, now_ms,
+                market_fill_count=2, market_risk_usd=3.00, slot_risk_usd=3.00,
+                unsettled_risk_usd=3.00, cum_realized_pnl=0.0,
+            )
+            self.assertIsNone(it2)
+            self.assertIn("本局已满", n2)
+
+            # Same-slot risk cap ($7.20) blocks order pushing above $7.20
+            it3, n3 = evaluate_v5e_entry(
+                cfg, ctx_btc, now_ms,
+                market_fill_count=1, market_risk_usd=1.50, slot_risk_usd=6.10,
+                unsettled_risk_usd=6.10, cum_realized_pnl=0.0,
+            )
+            self.assertIsNone(it3)
+            self.assertIn("单局三币总风险超限", n3)
+
+            # Worst-case -$50 pre-trade guard: cum_pnl = -48.60, new BTC $1.50 -> -50.10 <= -50 -> blocked!
+            it4, n4 = evaluate_v5e_entry(
+                cfg, ctx_btc, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=-48.60,
+            )
+            self.assertIsNone(it4)
+            self.assertIn("止损线", n4)
+
+    def test_global_50u_stop_loss_persists_lock_and_blocks_restart(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td)
+                cfg = _make_cfg(p, {"MAX_TOTAL_LOSS_USD": "50.0"})
+                bot = V5ELiveBot(cfg)
+                try:
+                    now_ms = bot.now_ms()
+                    # Seed a settled market with -$50.50 realized loss
+                    slug = "btc-updown-15m-1700000100"
+                    bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", now_ms - 900_000, now_ms - 10_000, 50_000.0, True, now_ms)
+                    bot.ledger.record_fill(
+                        order_hash="0x" + "1" * 64, order_id="o1", mode="paper", strategy=STRATEGY_ID,
+                        slug=slug, spec_key="BTC-15M", asset="BTC", tf="15m", side="up",
+                        fill_ms=now_ms - 300_000, shares=84.1667, price=0.60, source="paper",
+                        place_rtt_ms=0, fill_book_mid=0.61, ctx_json="{}", fee_u=0.0,
+                    )
+                    bot.ledger.settle_market(slug, "down", 49_000.0, official=True, now_ms=now_ms)
+                    self.assertLessEqual(bot.ledger.cumulative_realized_pnl("paper"), -50.0)
+
+                    # Seed an active order to verify stop-loss cancels it!
+                    bot.ledger.record_order_prepared(
+                        order_hash="0x" + "2" * 64, salt=2, mode="paper", strategy=STRATEGY_ID,
+                        slug="btc-updown-15m-1700001000", market_id="m2", spec_key="BTC-15M",
+                        asset="BTC", tf="15m", start_ms=now_ms, side="up", price=0.60, shares=2.5,
+                        notional_u=1.50, created_ms=now_ms, expiry_ms=now_ms + 900_000,
+                        model_p_at_place=0.68, edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62,
+                        ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order("0x" + "2" * 64, order_id="o2", status="open", now_ms=now_ms)
+
+                    await bot.step_keys(["BTC-15M"], allow_place=True, wait_submits=True)
+                    self.assertTrue(bot.stop_loss_tripped)
+                    self.assertTrue(bot.stopping.is_set())
+                    self.assertEqual(len(bot.ledger.active_orders("paper")), 0)
+                    lock = read_stop_loss_lock(cfg.stop_loss_lock_path)
+                    self.assertIsNotNone(lock)
+                    assert lock is not None
+                    self.assertTrue(lock.get("locked"))
+                finally:
+                    bot.close()
+
+                # New bot instance MUST immediately refuse to run while STOP_LOSS_LOCK.json exists!
+                bot2 = V5ELiveBot(cfg)
+                try:
+                    await bot2.run(once=True)
+                    self.assertTrue(bot2.stop_loss_tripped)
+                finally:
+                    bot2.close()
+
+                # Manual unlock + anchor reset clears lock & resets cumulative PnL anchor cleanly!
+                self.assertTrue(clear_stop_loss_lock(cfg.stop_loss_lock_path))
+                ld = Ledger(cfg.data_dir)
+                try:
+                    ld.reset_stop_loss_anchor(bot.now_ms() + 1000)
+                    self.assertAlmostEqual(ld.cumulative_realized_pnl("paper"), 0.0)
+                finally:
+                    ld.close()
+
+        asyncio.run(_run())
+
+
+class TestLiveReconcileAndInflightCancel(unittest.TestCase):
+    def test_http_409_stays_unknown_and_inflight_cancel_fires(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td)
+                cfg = _make_cfg(p)
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"  # test live state machine with mocked API!
+                try:
+                    now_ms = bot.now_ms()
+                    spec = ALL_SPECS["BTC-15M"]
+                    st_ms, en_ms = spec.current_window(now_ms)
+                    slug = spec.slug_of(st_ms)
+                    ws = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug)
+                    ws.meta = MarketMeta(
+                        market_id="m1", slug=slug, condition_id="0x" + "1" * 64, question="q",
+                        status="OPEN", trading_status="OPEN", fee_bps=200, neg_risk=False,
+                        yield_bearing=False, up_token="1", down_token="2", up_index_set=1,
+                        down_index_set=2, up_is_first=True, start_price=50_000.0,
+                        resolved_outcome=None, fetched_ms=now_ms,
+                    )
+                    bot.windows[spec.key] = ws
+                    bot.ledger.upsert_market(slug, "m1", spec.key, "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+
+                    # 1) Prepare order & simulate HTTP 409 / timeout on create_order
+                    oh1 = "0x" + "a" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh1, salt=1, mode="live", strategy=STRATEGY_ID, slug=slug,
+                        market_id="m1", spec_key=spec.key, asset="BTC", tf="15m", start_ms=st_ms,
+                        side="up", price=0.60, shares=2.5, notional_u=1.50, created_ms=now_ms,
+                        expiry_ms=en_ms + 60_000, model_p_at_place=0.68, edge_at_place_c=8.0,
+                        placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+
+                    async def _raise_timeout(_body: dict, **_kw: Any) -> dict[str, str]:
+                        raise ApiError("网络错误: read timeout", status=0)
+
+                    bot.api.create_order = _raise_timeout  # type: ignore[method-assign]
+                    intent_stub = type("I", (), {"side": "up", "edge_c": 8.0})()
+                    meta_stub = {"price": 0.60, "shares": 2.5, "notional_usd": 1.50}
+                    await bot._submit_live_order((oh1, {}, meta_stub, intent_stub, ws, now_ms))  # type: ignore[arg-type]
+
+                    row1 = bot.ledger.get_order(oh1)
+                    self.assertIsNotNone(row1)
+                    assert row1 is not None
+                    self.assertEqual(row1["status"], "unknown")
+                    # Slot & risk cap MUST remain reserved while `unknown`!
+                    self.assertGreaterEqual(bot.ledger.slot_risk_usd(st_ms, "live"), 1.49)
+
+                    # 2) In-flight cancel (`在途即撤`): arm cancel while POST /orders is awaiting!
+                    oh2 = "0x" + "b" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh2, salt=2, mode="live", strategy=STRATEGY_ID, slug=slug,
+                        market_id="m1", spec_key=spec.key, asset="BTC", tf="15m", start_ms=st_ms,
+                        side="up", price=0.60, shares=2.5, notional_u=1.50, created_ms=now_ms,
+                        expiry_ms=en_ms + 60_000, model_p_at_place=0.68, edge_at_place_c=8.0,
+                        placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    removed_calls: list[list[str]] = []
+
+                    async def _slow_create(_body: dict, **_kw: Any) -> dict[str, str]:
+                        bot._cancel_on_submit[oh2] = ("xex_shield", "OKX逆向急跳")
+                        return {"order_id": "oid-999", "hash": oh2, "code": "OK"}
+
+                    async def _mock_remove(ids: list[str]) -> dict[str, list[str]]:
+                        removed_calls.append(list(ids))
+                        return {"removed": list(ids), "noop": []}
+
+                    bot.api.create_order = _slow_create  # type: ignore[method-assign]
+                    bot.api.remove_orders = _mock_remove  # type: ignore[method-assign]
+                    await bot._submit_live_order((oh2, {}, meta_stub, intent_stub, ws, now_ms))  # type: ignore[arg-type]
+                    self.assertEqual(removed_calls, [["oid-999"]])
+                    row2 = bot.ledger.get_order(oh2)
+                    assert row2 is not None
+                    self.assertEqual(row2["status"], "cancelled_pending_check")
+                    self.assertEqual(row2["inflight_cancel"], 1)
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+
+class TestConsoleSecurityAndDrain(unittest.TestCase):
+    def test_console_fail_closed_hmac_lockout_drain_and_export(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            # Create a dummy .env file with secret to verify log export NEVER includes .env!
+            (p / ".env").write_text("PREDICT_PRIVATE_KEY=SUPER_SECRET_NEVER_EXPORT\n", encoding="utf-8")
+            cfg = _make_cfg(p)
+            bot = V5ELiveBot(cfg)
+            try:
+                # 1) Non-loopback without key -> 403 Fail-Closed!
+                c_bad = WebConsoleServer(bot, None, host="0.0.0.0", port=8788, control_key="")
+                st, _, _ = c_bad.dispatch("GET", "/api/state", {}, peer_ip="1.2.3.4")
+                self.assertEqual(st, 403)
+                # /health still returns 200 ok
+                st_h, _, body_h = c_bad.dispatch("GET", "/health", {}, peer_ip="127.0.0.1")
+                self.assertEqual((st_h, body_h), (200, b"ok"))
+
+                # 2) Loopback rejects proxied non-loopback X-Forwarded-For without key!
+                c_lo = WebConsoleServer(bot, None, host="127.0.0.1", port=8788, control_key="")
+                st_xff, _, _ = c_lo.dispatch("GET", "/api/state", {"X-Forwarded-For": "8.8.8.8"}, peer_ip="127.0.0.1")
+                self.assertEqual(st_xff, 403)
+
+                # 3) Token prefix + HMAC key + 5-try IP lockout
+                c_sec = WebConsoleServer(bot, None, host="0.0.0.0", port=8788, token="sec99", control_key="StrongPass!1")
+                self.assertEqual(c_sec.dispatch("GET", "/api/state", {"X-Control-Key": "StrongPass!1"})[0], 404)
+                st_ok, _, body_ok = c_sec.dispatch("GET", "/p/sec99/api/state", {"X-Control-Key": "StrongPass!1"})
+                self.assertEqual(st_ok, 200)
+                snap = json.loads(body_ok.decode("utf-8"))
+                self.assertEqual(snap["strategy"], STRATEGY_ID)
+
+                for _ in range(5):
+                    self.assertEqual(c_sec.dispatch("GET", "/p/sec99/api/state", {"X-Control-Key": "wrong"}, peer_ip="9.9.9.9")[0], 403)
+                self.assertEqual(c_sec.dispatch("GET", "/p/sec99/api/state", {"X-Control-Key": "StrongPass!1"}, peer_ip="9.9.9.9")[0], 429)
+
+                # 4) Safe log export (.zip default + .tar.gz fallback) contains ledger.sqlite3 + snapshot_now.json and NEVER .env
+                st_exp, ctype_exp, zip_bytes = c_sec.dispatch(
+                    "POST", "/p/sec99/api/export-logs", {"X-Control-Key": "StrongPass!1"}, b'{"format":"zip"}'
+                )
+                self.assertEqual(st_exp, 200)
+                self.assertEqual(ctype_exp, "application/zip")
+                with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
+                    names = zf.namelist()
+                    self.assertIn("ledger.sqlite3", names)
+                    self.assertIn("snapshot_now.json", names)
+                    self.assertNotIn(".env", names)
+
+                st_tgz, ctype_tgz, tar_bytes = c_sec.dispatch(
+                    "POST", "/p/sec99/api/export-logs", {"X-Control-Key": "StrongPass!1"}, b'{"format":"tar.gz"}'
+                )
+                self.assertEqual(st_tgz, 200)
+                self.assertEqual(ctype_tgz, "application/gzip")
+                with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+                    self.assertIn("ledger.sqlite3", tf.getnames())
+                    self.assertNotIn(".env", tf.getnames())
+
+                # 5) Drain action cancels resting orders and sets drain_ready=True
+                async def _test_drain() -> None:
+                    now_ms = bot.now_ms()
+                    bot.ledger.record_order_prepared(
+                        order_hash="0x" + "c" * 64, salt=3, mode="paper", strategy=STRATEGY_ID,
+                        slug="btc-updown-15m-1700001000", market_id="m2", spec_key="BTC-15M",
+                        asset="BTC", tf="15m", start_ms=now_ms, side="up", price=0.60, shares=2.5,
+                        notional_u=1.50, created_ms=now_ms, expiry_ms=now_ms + 900_000,
+                        model_p_at_place=0.68, edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62,
+                        ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order("0x" + "c" * 64, order_id="p3", status="open", now_ms=now_ms)
+                    res = await bot.console_action({"action": "drain"})
+                    self.assertTrue(res["ok"])
+                    self.assertTrue(bot.draining)
+                    self.assertEqual(len(bot.ledger.active_orders("paper")), 0)
+                    self.assertTrue(bot.get_console_snapshot()["drain_ready"])
+
+                asyncio.run(_test_drain())
+            finally:
+                bot.close()
+
+
+class TestSignerParityAndMarkoutAndNoop(unittest.TestCase):
+    def test_eip712_and_kernel_signer_matches_reference(self) -> None:
+        try:
+            import eth_account  # noqa: F401
+        except ImportError:
+            self.skipTest("eth-account not installed in local system python")
+
+        from predict_client import Wallet, make_post_only_body
+
+        dummy_pk = "0x" + "11" * 32
+        dummy_kernel = "0x2222222222222222222222222222222222222222"
+        w_eoa = Wallet(dummy_pk, chain_id=56)
+        w_ker = Wallet(dummy_pk, chain_id=56, predict_account=dummy_kernel)
+
+        h1, b1, m1 = make_post_only_body(
+            wallet=w_eoa, token_id="123456789", price=0.67, shares=compute_buy_shares(0.67, 1.02),
+            fee_bps=200, expiration_sec=1_800_000_000, neg_risk=False, yield_bearing=False, salt=42,
+        )
+        self.assertTrue(h1.startswith("0x") and len(h1) == 66)
+        self.assertGreaterEqual(m1["notional_usd"], 1.02)
+        self.assertTrue(b1["data"]["isPostOnly"])
+
+        h2, b2, _ = make_post_only_body(
+            wallet=w_ker, token_id="123456789", price=0.67, shares=compute_buy_shares(0.67, 1.02),
+            fee_bps=200, expiration_sec=1_800_000_000, neg_risk=False, yield_bearing=False, salt=42,
+        )
+        self.assertTrue(b2["data"]["order"]["signature"].startswith("0x01"))
+
+        ref_dir = ROOT.parent / "crypto_tail_maker_m"
+        if (ref_dir / "predict_client.py").exists():
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("ref_ctm_pc", ref_dir / "predict_client.py")
+            assert spec is not None and spec.loader is not None
+            ref_pc = importlib.util.module_from_spec(spec)
+            sys.modules["ref_ctm_pc"] = ref_pc
+            try:
+                spec.loader.exec_module(ref_pc)
+            finally:
+                sys.modules.pop("ref_ctm_pc", None)
+            ref_eoa = ref_pc.Wallet(dummy_pk, chain_id=56)
+            ref_ker = ref_pc.Wallet(dummy_pk, chain_id=56, predict_account=dummy_kernel)
+            rh1, rb1, _ = ref_pc.make_post_only_body(
+                wallet=ref_eoa, token_id="123456789", price=0.67, shares=compute_buy_shares(0.67, 1.02),
+                fee_bps=200, expiration_sec=1_800_000_000, neg_risk=False, yield_bearing=False, salt=42,
+            )
+            rh2, rb2, _ = ref_pc.make_post_only_body(
+                wallet=ref_ker, token_id="123456789", price=0.67, shares=compute_buy_shares(0.67, 1.02),
+                fee_bps=200, expiration_sec=1_800_000_000, neg_risk=False, yield_bearing=False, salt=42,
+            )
+            self.assertEqual(h1, rh1)
+            self.assertEqual(b1["data"]["order"]["signature"], rb1["data"]["order"]["signature"])
+            self.assertEqual(h2, rh2)
+            self.assertEqual(b2["data"]["order"]["signature"], rb2["data"]["order"]["signature"])
+
+    def test_multi_market_slot_risk_noop_fill_and_markout_backfill(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td))
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                try:
+                    now_ms = 1_700_000_500_000
+                    st_ms, en_ms = ALL_SPECS["BTC-15M"].current_window(now_ms)
+                    for key, usd in (("BTC-15M", 3.00), ("ETH-15M", 2.04), ("BNB-15M", 1.02)):
+                        sp = ALL_SPECS[key]
+                        sl = sp.slug_of(st_ms)
+                        bot.ledger.upsert_market(sl, key, key, sp.asset, "15m", st_ms, en_ms, 100.0, True, now_ms)
+                        bot.ledger.record_fill(
+                            order_hash="0x" + key[0].lower() * 64, order_id=f"oid-{key}", mode="live",
+                            strategy=STRATEGY_ID, slug=sl, spec_key=key, asset=sp.asset, tf="15m",
+                            side="up", fill_ms=now_ms - 35_000, shares=usd / 0.60, price=0.60,
+                            source="predict_api:FILLED", place_rtt_ms=18, fill_book_mid=0.59, ctx_json="{}",
+                        )
+                    # Total across all 3 markets in same 15m slot = 3.00 + 2.04 + 1.02 = $6.06
+                    self.assertAlmostEqual(bot.ledger.slot_risk_usd(st_ms, "live"), 6.06, places=2)
+
+                    # Markout backfill for 5s and 30s on BTC-15M
+                    btc_sp = ALL_SPECS["BTC-15M"]
+                    btc_ws = WindowState(spec=btc_sp, start_ms=st_ms, end_ms=en_ms, slug=btc_sp.slug_of(st_ms))
+                    btc_ws.book = OrderBook("BTC-15M", ((0.64, 50.0),), ((0.66, 50.0),), now_ms, "ws")
+                    bot.windows["BTC-15M"] = btc_ws
+                    pending = bot.ledger.fills_needing_markout(now_ms, "live", [btc_ws.slug])
+                    self.assertEqual(len(pending), 1)
+                    bot.ledger.update_markout(int(pending[0]["fill_id"]), 5, 5.0)
+                    bot.ledger.update_markout(int(pending[0]["fill_id"]), 30, 5.0)
+                    self.assertEqual(len(bot.ledger.fills_needing_markout(now_ms, "live", [btc_ws.slug])), 0)
+
+                    # Noop cancel triggers immediate get_order_by_hash and books the filled shares
+                    oh_np = "0x" + "d" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_np, salt=9, mode="live", strategy=STRATEGY_ID,
+                        slug=btc_ws.slug, market_id="BTC-15M", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms - 2_000, expiry_ms=en_ms + 60_000, model_p_at_place=0.68,
+                        edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh_np, order_id="oid-np", status="open", now_ms=now_ms - 1_500)
+
+                    async def _mock_rm(_ids: list[str]) -> dict[str, list[str]]:
+                        return {"removed": [], "noop": ["oid-np"]}
+
+                    async def _mock_get(_oh: str, **_kw: Any) -> dict[str, Any]:
+                        return {"id": "oid-np", "hash": oh_np, "status": "FILLED", "amount": "2500000000000000000", "amountFilled": "2500000000000000000"}
+
+                    bot.api.remove_orders = _mock_rm  # type: ignore[method-assign]
+                    bot.api.get_order_by_hash = _mock_get  # type: ignore[method-assign]
+                    ord_np = bot.ledger.get_order(oh_np)
+                    assert ord_np is not None
+                    await bot._cancel_single_live_oid(ord_np, "xex_shield", "OKX急跳", now_ms)
+                    after_np = bot.ledger.get_order(oh_np)
+                    assert after_np is not None
+                    self.assertEqual(after_np["status"], "filled")
+                    self.assertAlmostEqual(float(after_np["filled_shares"]), 2.5, places=4)
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+
+class TestAuditRegressionGuards(unittest.TestCase):
+    def test_env_aliases_and_strict_format_validation_and_full_price_grid(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            # Default config must have BNB auto-redeem OFF (Predict account auto-claims)
+            cfg_def = _make_cfg(p)
+            self.assertFalse(cfg_def.live_redeem_enabled)
+
+            cfg = _make_cfg(p, {
+                "PREDICT_ADDRESS": "0x1111111111111111111111111111111111111111",
+                "PREDICT_CHAIN_ID": "56",
+                "LIVE_AUTO_REDEEM": "true",
+                "PORT": "9099",
+                "WEB_TOKEN": "Token_Good-1234",
+            })
+            self.assertEqual(cfg.predict_account, "0x1111111111111111111111111111111111111111")
+            self.assertEqual(cfg.chain_id, 56)
+            self.assertTrue(cfg.live_redeem_enabled)
+            self.assertEqual(cfg.web_console_port, 9099)
+            self.assertEqual(cfg.web_token, "Token_Good-1234")
+
+            # Testnet 97 strictly rejected (mainnet 56 only!)
+            with self.assertRaises(ValueError):
+                _make_cfg(p, {"CHAIN_ID": "97"})
+
+            # Invalid private key rejected
+            with self.assertRaises(ValueError):
+                _make_cfg(p, {"PREDICT_PRIVATE_KEY": "not_hex_key"})
+            # Invalid predict address rejected
+            with self.assertRaises(ValueError):
+                _make_cfg(p, {"PREDICT_ACCOUNT": "0x12345"})
+            # Invalid WEB_TOKEN (too short or bad chars) rejected
+            with self.assertRaises(ValueError):
+                _make_cfg(p, {"WEB_TOKEN": "short"})
+            with self.assertRaises(ValueError):
+                _make_cfg(p, {"WEB_TOKEN": "bad/token with space"})
+
+        # Exhaustive 1c..99c x ($1.00, $1.02, $1.50) upward quantization check
+        for target_usd in (1.00, 1.02, 1.50):
+            for cents in range(1, 100):
+                px = cents / 100.0
+                sh = compute_buy_shares(px, target_usd)
+                amt = limit_order_amounts(True, px, sh)
+                self.assertGreaterEqual(amt["notional"] / 1e18, max(1.00, target_usd) - 1e-9)
+
+    def test_express_loop_preserves_book_dirty_keys_across_coalesce_skip(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td))
+                bot = V5ELiveBot(cfg)
+                try:
+                    seen_calls: list[tuple[list[str], set[str]]] = []
+
+                    async def _spy_step(
+                        keys: list[str], *, allow_place: bool = True,
+                        book_dirty_keys: set[str] | None = None,
+                        force_entry_keys: set[str] | None = None,
+                        wait_submits: bool = True,
+                    ) -> None:
+                        seen_calls.append((list(keys), set(book_dirty_keys or set())))
+                        bot.stopping.set()
+
+                    bot.step_keys = _spy_step  # type: ignore[method-assign]
+                    # Put express_loop inside placement debounce + urgent coalesce window!
+                    import time
+                    now_m = time.monotonic()
+                    bot._last_place_mono = now_m
+                    bot._last_urgent_mono = now_m
+                    bot._active_order_keys = {"BTC-15M"}
+                    bot.dirty_keys.add("BTC-15M")
+                    bot._book_dirty_keys.add("BTC-15M")
+                    bot.express_event.set()
+
+                    await asyncio.wait_for(bot.express_loop(), timeout=2.0)
+                    self.assertTrue(seen_calls)
+                    self.assertIn("BTC-15M", seen_calls[0][1])
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_cancel_race_never_downgrades_terminal_filled_order(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td))
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                try:
+                    now_ms = 1_700_000_500_000
+                    st_ms, en_ms = ALL_SPECS["BTC-15M"].current_window(now_ms)
+                    slug = ALL_SPECS["BTC-15M"].slug_of(st_ms)
+                    bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+                    oh = "0x" + "e" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh, salt=11, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms - 1000, expiry_ms=en_ms + 60_000, model_p_at_place=0.68,
+                        edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh, order_id="oid-race", status="open", now_ms=now_ms - 900)
+
+                    # Simulate sync_live_orders_once marking order FILLED *while* remove_orders() is in flight!
+                    async def _racing_remove(_ids: list[str]) -> dict[str, list[str]]:
+                        bot.ledger.update_order(oh, status="filled", filled_shares=2.5, final_checked_ms=now_ms, now_ms=now_ms)
+                        return {"removed": [], "noop": ["oid-race"]}
+
+                    async def _failing_get(_oh: str, **_kw: Any) -> dict[str, Any]:
+                        raise ApiError("transient timeout")
+
+                    bot.api.remove_orders = _racing_remove  # type: ignore[method-assign]
+                    bot.api.get_order_by_hash = _failing_get  # type: ignore[method-assign]
+                    ord_snap = bot.ledger.get_order(oh)
+                    assert ord_snap is not None
+                    await bot._cancel_single_live_oid(ord_snap, "xex_shield", "并发竞态测试", now_ms)
+
+                    # MUST remain terminal `filled` and NEVER resurrect into active_orders as `unknown`!
+                    after = bot.ledger.get_order(oh)
+                    assert after is not None
+                    self.assertEqual(after["status"], "filled")
+                    self.assertEqual(len(bot.ledger.active_orders("live")), 0)
+
+                    # Direct ledger defense-in-depth check too:
+                    bot.ledger.update_order(oh, status="unknown", filled_shares=0.0, now_ms=now_ms + 10)
+                    after2 = bot.ledger.get_order(oh)
+                    assert after2 is not None
+                    self.assertEqual(after2["status"], "filled")
+                    self.assertAlmostEqual(float(after2["filled_shares"]), 2.5, places=4)
+                    self.assertEqual(len(bot.ledger.active_orders("live")), 0)
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_step_keys_cancels_ttl_window_end_and_stale_feed_when_ctx_is_none(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td))
+                bot = V5ELiveBot(cfg)
+                try:
+                    spec = ALL_SPECS["BTC-15M"]
+                    now_ms = bot.now_ms()
+                    st_ms, en_ms = spec.current_window(now_ms)
+                    slug = spec.slug_of(st_ms)
+                    ws = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug)
+                    bot.windows["BTC-15M"] = ws
+                    bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, None, False, now_ms)
+
+                    # Note: ws.line is None & no spot ticks -> _build_market_context() returns None!
+                    # Case A: 15s TTL exceeded -> MUST still cancel!
+                    oh_ttl = "0x" + "f" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_ttl, salt=21, mode="paper", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms - 16_000, expiry_ms=en_ms + 60_000, model_p_at_place=0.68,
+                        edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh_ttl, order_id="p-ttl", status="open", now_ms=now_ms - 16_000)
+                    await bot.step_keys(["BTC-15M"], allow_place=False, wait_submits=True)
+                    r_ttl = bot.ledger.get_order(oh_ttl)
+                    assert r_ttl is not None
+                    self.assertEqual(r_ttl["status"], "cancelled")
+                    self.assertEqual(r_ttl["cancel_source"], "ttl")
+
+                    # Case B: Fresh order (2s old) but Spot/Book missing -> stale_feed emergency cancel!
+                    oh_stale = "0x" + "9" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_stale, salt=22, mode="paper", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms - 2_000, expiry_ms=en_ms + 60_000, model_p_at_place=0.68,
+                        edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh_stale, order_id="p-stale", status="open", now_ms=now_ms - 2_000)
+                    await bot.step_keys(["BTC-15M"], allow_place=False, wait_submits=True)
+                    r_st = bot.ledger.get_order(oh_stale)
+                    assert r_st is not None
+                    self.assertEqual(r_st["status"], "cancelled")
+                    self.assertEqual(r_st["cancel_source"], "stale_feed")
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_pending_cancel_blind_window_reserves_risk_for_3500ms(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ld = Ledger(Path(td) / "data")
+            try:
+                t0 = 1_700_000_500_000
+                st_ms, en_ms = ALL_SPECS["BTC-15M"].current_window(t0)
+                slug = ALL_SPECS["BTC-15M"].slug_of(st_ms)
+                ld.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, t0)
+                oh = "0x" + "7" * 64
+                ld.record_order_prepared(
+                    order_hash=oh, salt=31, mode="live", strategy=STRATEGY_ID,
+                    slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                    start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                    created_ms=t0, expiry_ms=en_ms + 60_000, model_p_at_place=0.68,
+                    edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                )
+                ld.update_order(oh, order_id="oid-7", status="cancelled_pending_check", cancelled_ms=t0 + 500, now_ms=t0 + 500)
+                # 1.5s after cancel -> STILL reserved in slot/unsettled/market risk!
+                self.assertAlmostEqual(ld.slot_risk_usd(st_ms, "live", now_ms=t0 + 2_000), 1.50, places=2)
+                self.assertAlmostEqual(ld.unsettled_risk_usd("live", now_ms=t0 + 2_000), 1.50, places=2)
+                self.assertAlmostEqual(ld.market_risk_usd(slug, "live", now_ms=t0 + 2_000), 1.50, places=2)
+                # 4.0s after cancel (>3.5s) -> reserve auto-expires!
+                self.assertAlmostEqual(ld.slot_risk_usd(st_ms, "live", now_ms=t0 + 4_500), 0.0, places=4)
+            finally:
+                ld.close()
+
+    def test_console_trailing_slash_and_mode_isolated_market_history(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            cfg = _make_cfg(p)
+            bot = V5ELiveBot(cfg)
+            try:
+                now_ms = 1_700_000_500_000
+                st_ms, en_ms = ALL_SPECS["BTC-15M"].current_window(now_ms)
+                slug = ALL_SPECS["BTC-15M"].slug_of(st_ms)
+                bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+                # Record a PAPER fill of $3.00 and settle it
+                bot.ledger.record_fill(
+                    order_hash="0x" + "5" * 64, order_id="p5", mode="paper", strategy=STRATEGY_ID,
+                    slug=slug, spec_key="BTC-15M", asset="BTC", tf="15m", side="up",
+                    fill_ms=now_ms - 5_000, shares=5.0, price=0.60, source="paper",
+                    place_rtt_ms=0, fill_book_mid=0.61, ctx_json="{}",
+                )
+                bot.ledger.settle_market(slug, "up", 51_000.0, official=True, now_ms=now_ms)
+
+                # Switch bot to live view -> /control/ returns 200 and /api/history markets shows $0.00 live cost (not paper's $3.00!)
+                bot.mode = "live"
+                c = WebConsoleServer(bot, None, host="127.0.0.1", port=8788)
+                st_ctrl, _, _ = c.dispatch("GET", "/control/", {})
+                self.assertEqual(st_ctrl, 200)
+                st_h, _, raw_h = c.dispatch("GET", "/api/history", {})
+                self.assertEqual(st_h, 200)
+                hist = json.loads(raw_h.decode("utf-8"))
+                self.assertEqual(len(hist["fills"]), 0)
+                self.assertEqual(len(hist["markets"]), 1)
+                self.assertAlmostEqual(float(hist["markets"][0]["cost_u"]), 0.0, places=4)
+                self.assertAlmostEqual(float(hist["markets"][0]["pnl_u"]), 0.0, places=4)
+            finally:
+                bot.close()
+
+    def test_nonblocking_live_cancel_does_not_block_other_coin_urgent_cancel(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td))
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                try:
+                    now_ms = bot.now_ms()
+                    for key, oh, oid in (
+                        ("BTC-15M", "0x" + "1" * 64, "oid-btc"),
+                        ("ETH-15M", "0x" + "2" * 64, "oid-eth"),
+                    ):
+                        sp = ALL_SPECS[key]
+                        st_ms, en_ms = sp.current_window(now_ms)
+                        sl = sp.slug_of(st_ms)
+                        bot.windows[key] = WindowState(spec=sp, start_ms=st_ms, end_ms=en_ms, slug=sl)
+                        bot.ledger.upsert_market(sl, key, key, sp.asset, "15m", st_ms, en_ms, None, False, now_ms)
+                        bot.ledger.record_order_prepared(
+                            order_hash=oh, salt=1, mode="live", strategy=STRATEGY_ID,
+                            slug=sl, market_id=key, spec_key=key, asset=sp.asset, tf="15m",
+                            start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                            created_ms=now_ms - 16_000, expiry_ms=en_ms + 60_000, model_p_at_place=0.68,
+                            edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                        )
+                        bot.ledger.update_order(oh, order_id=oid, status="open", now_ms=now_ms - 16_000)
+
+                    btc_started = asyncio.Event()
+                    btc_release = asyncio.Event()
+                    eth_done = asyncio.Event()
+
+                    async def _mock_rm(ids: list[str]) -> dict[str, list[str]]:
+                        if "oid-btc" in ids:
+                            btc_started.set()
+                            await btc_release.wait()
+                            return {"removed": list(ids), "noop": []}
+                        eth_done.set()
+                        return {"removed": list(ids), "noop": []}
+
+                    bot.api.remove_orders = _mock_rm  # type: ignore[method-assign]
+
+                    # 1) BTC cancel starts & hangs on network, yet step_keys(wait_submits=False) returns immediately!
+                    await asyncio.wait_for(bot.step_keys(["BTC-15M"], allow_place=False, wait_submits=False), timeout=0.5)
+                    await asyncio.wait_for(btc_started.wait(), timeout=0.5)
+                    self.assertFalse(bot.decision_lock.locked())
+
+                    # 2) While BTC HTTP cancel is STILL hung, ETH urgent cancel completes immediately!
+                    await asyncio.wait_for(bot.step_keys(["ETH-15M"], allow_place=False, wait_submits=False), timeout=0.5)
+                    await asyncio.wait_for(eth_done.wait(), timeout=0.5)
+
+                    # Clean up BTC task
+                    btc_release.set()
+                    if bot._inflight_cancels:
+                        await asyncio.wait_for(asyncio.gather(*list(bot._inflight_cancels)), timeout=1.0)
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_express_loop_includes_active_order_keys_so_quiet_coin_ttl_never_starves(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td))
+                bot = V5ELiveBot(cfg)
+                try:
+                    seen: list[list[str]] = []
+
+                    async def _spy_step(
+                        keys: list[str], *, allow_place: bool = True,
+                        book_dirty_keys: set[str] | None = None,
+                        force_entry_keys: set[str] | None = None,
+                        wait_submits: bool = True,
+                    ) -> None:
+                        seen.append(list(keys))
+                        bot.stopping.set()
+
+                    bot.step_keys = _spy_step  # type: ignore[method-assign]
+                    # Only BTC is ticking, BNB is dead silent but has an active resting order!
+                    bot._last_place_mono = 0.0
+                    bot._active_order_keys = {"BNB-15M"}
+                    bot.dirty_keys = {"BTC-15M"}
+                    bot.express_event.set()
+
+                    await asyncio.wait_for(bot.express_loop(), timeout=2.0)
+                    self.assertTrue(seen)
+                    self.assertIn("BTC-15M", seen[0])
+                    self.assertIn("BNB-15M", seen[0])
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_pause_keeps_resting_orders_while_drain_cancels_and_rollover_throttles(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td))
+                bot = V5ELiveBot(cfg)
+                try:
+                    spec = ALL_SPECS["BTC-15M"]
+                    now_ms = bot.now_ms()
+                    st_ms, en_ms = spec.current_window(now_ms)
+                    slug = spec.slug_of(st_ms)
+                    ws = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug)
+                    ws.line = 50_000.0
+                    ws.book = OrderBook("m1", ((0.60, 100.0),), ((0.62, 100.0),), now_ms, "ws")
+                    ws.l1_state.update(ws.book, now_ms)
+                    bot.windows["BTC-15M"] = ws
+                    bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+
+                    # Seed calm context so normal shield won't cancel
+                    from feeds import SpotTick
+                    from pricing_v5e import MultiScaleVol
+                    bot.spot.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_149.0, 50_151.0, 50_150.0, now_ms, 1.0, 1.0)
+                    bot.vol_multi["BTCUSDT"] = MultiScaleVol(0.55, 0.55, 0.55, 0.55)
+                    bot.deribit.quotes["BTC"] = type("Q", (), {"atm_iv": 0.60, "ts_ms": now_ms})()  # type: ignore[assignment]
+                    ctx = bot._build_market_context(ws, now_ms, 1.0)
+                    assert ctx is not None
+                    p_up = compute_v5e_p_up(ctx, now_ms)
+                    assert p_up is not None
+
+                    oh = "0x" + "8" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh, salt=81, mode="paper", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms - 1_000, expiry_ms=en_ms + 60_000, model_p_at_place=p_up,
+                        edge_at_place_c=(p_up - 0.60) * 100.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh, order_id="p81", status="open", now_ms=now_ms - 1_000)
+
+                    # `pause` must NOT force-cancel resting order!
+                    await bot.console_action({"action": "pause"})
+                    await bot.step_keys(["BTC-15M"], allow_place=True, wait_submits=True)
+                    r_p = bot.ledger.get_order(oh)
+                    assert r_p is not None
+                    self.assertEqual(r_p["status"], "open")
+
+                    # `drain` MUST force-cancel resting order!
+                    await bot.console_action({"action": "drain"})
+                    r_d = bot.ledger.get_order(oh)
+                    assert r_d is not None
+                    self.assertEqual(r_d["status"], "cancelled")
+
+                    # Rolled-over live order already in `cancelling` (<2s ago) must NOT spam remove_orders!
+                    bot.mode = "live"
+                    bot.draining = False
+                    bot.paused = False
+                    old_slug = "btc-updown-15m-1000000000"
+                    oh_old = "0x" + "6" * 64
+                    bot.ledger.upsert_market(old_slug, "m0", "BTC-15M", "BTC", "15m", 1_000_000_000_000, 1_000_000_900_000, 50_000.0, True, now_ms)
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_old, salt=82, mode="live", strategy=STRATEGY_ID,
+                        slug=old_slug, market_id="m0", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=1_000_000_000_000, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms - 5_000, expiry_ms=en_ms + 60_000, model_p_at_place=0.68,
+                        edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(
+                        oh_old, order_id="oid-old", status="cancelling",
+                        cancel_sent_ms=now_ms - 200, now_ms=now_ms - 200,
+                    )
+                    calls: list[list[str]] = []
+
+                    async def _spy_rm(ids: list[str]) -> dict[str, list[str]]:
+                        calls.append(list(ids))
+                        return {"removed": list(ids), "noop": []}
+
+                    bot.api.remove_orders = _spy_rm  # type: ignore[method-assign]
+                    await bot.step_keys(["BTC-15M"], allow_place=False, wait_submits=True)
+                    self.assertEqual(calls, [])
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_shadow_parity_oracle_upgrade_crossed_book_and_strong_xex_force_entry(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                try:
+                    now_ms = bot.now_ms()
+                    spec = ALL_SPECS["BTC-15M"]
+                    st_ms, en_ms = spec.current_window(now_ms)
+                    slug = spec.slug_of(st_ms)
+
+                    # 1) Oracle strike upgrade: first discover returns start_price=None, second returns official 50123.45!
+                    call_n = 0
+
+                    async def _mock_discover(sl: str, t_ms: int) -> MarketMeta:
+                        nonlocal call_n
+                        call_n += 1
+                        return MarketMeta(
+                            market_id="m-orc", slug=sl, condition_id="0x" + "1" * 64, question="q",
+                            status="OPEN", trading_status="OPEN", fee_bps=200, neg_risk=False,
+                            yield_bearing=False, up_token="1", down_token="2", up_index_set=1,
+                            down_index_set=2, up_is_first=True,
+                            start_price=None if call_n == 1 else 50_123.45,
+                            resolved_outcome=None, fetched_ms=t_ms,
+                        )
+
+                    async def _mock_candle(_sym: str, _oms: int) -> float:
+                        return 50_100.0
+
+                    async def _mock_ob(_mid: str) -> tuple[tuple[tuple[float, float], ...], tuple[tuple[float, float], ...]]:
+                        return ((0.60, 100.0),), ((0.62, 100.0),)
+
+                    bot.api.discover_market = _mock_discover  # type: ignore[method-assign]
+                    bot.spot.candle_close = _mock_candle  # type: ignore[method-assign]
+                    bot.api.get_orderbook = _mock_ob  # type: ignore[method-assign]
+                    await bot.roll_and_discover()
+                    ws = bot.windows["BTC-15M"]
+                    self.assertFalse(ws.line_is_oracle)
+                    # Simulate >=8s elapsed -> roll_and_discover MUST upgrade ws.line to official oracle!
+                    ws.last_meta_try -= 9.0
+                    await bot.roll_and_discover()
+                    self.assertTrue(ws.line_is_oracle)
+                    self.assertAlmostEqual(ws.line or 0.0, 50_123.45, places=2)
+
+                    # 2) Crossed / one-sided Predict WS book MUST be rejected without corrupting ws.book or L1PullState!
+                    good_bk = OrderBook("m-orc", ((0.60, 100.0),), ((0.62, 100.0),), now_ms, "ws")
+                    ws.book = good_bk
+                    ws.l1_state.update(good_bk, now_ms)
+                    bot._on_ws_book("m-orc", ((0.65, 50.0),), ((0.62, 50.0),), now_ms + 10)  # crossed!
+                    self.assertIs(ws.book, good_bk)
+                    self.assertAlmostEqual(ws.l1_state.up_l1_peak, 100.0)
+                    bot._on_ws_book("m-orc", ((0.60, 10.0),), (), now_ms + 20)  # empty ask!
+                    self.assertIs(ws.book, good_bk)
+
+                    # 3) Strong OKX/Bybit xex pulse (|xex| >= 2.0bp) sets _force_entry_keys & bypasses 180ms throttle!
+                    from feeds import SpotTick
+                    bot.spot.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_000.0, 50_000.0, 50_000.0, now_ms, 1.0, 1.0)
+                    bot.xex.update_spot_ref("BTCUSDT", 50_000.0, now_ms - 500)
+                    bot.xex.on_ext_bbo("okx", "BTCUSDT", 50_000.0, 50_000.0, now_ms - 400, 1.0, 1.0)
+                    bot._force_entry_keys.clear()
+                    # Jump OKX by +4bp -> consensus xex ~ +4bp >= 2.0bp -> triggers _on_ext_tick -> _force_entry_keys!
+                    bot.xex.on_ext_bbo("okx", "BTCUSDT", 50_020.0, 50_020.0, now_ms, 1.0, 1.0)
+                    self.assertIn("BTC-15M", bot._force_entry_keys)
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_before_send_aborts_live_order_unsent_on_pause_or_cancel_on_submit(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                try:
+                    now_ms = bot.now_ms()
+                    spec = ALL_SPECS["BTC-15M"]
+                    st_ms, en_ms = spec.current_window(now_ms)
+                    slug = spec.slug_of(st_ms)
+                    ws = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug)
+                    bot.windows["BTC-15M"] = ws
+                    bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+
+                    oh = "0x" + "a" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh, salt=101, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms, expiry_ms=en_ms + 60_000, model_p_at_place=0.68,
+                        edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+
+                    # Simulate operator clicking `pause` WHILE ensure_auth() is running (BEFORE HTTP bytes go out!)
+                    http_sent = False
+
+                    async def _slow_auth() -> None:
+                        bot.paused = True
+                        bot.pause_reason = "紧急暂停"
+                        bot.api.jwt = "fake.jwt.tok"
+
+                    def _forbid_http(*_a: Any, **_kw: Any) -> str:
+                        nonlocal http_sent
+                        http_sent = True
+                        raise AssertionError("HTTP MUST NOT be transmitted when before_send aborts!")
+
+                    bot.api.ensure_auth = _slow_auth  # type: ignore[method-assign]
+                    import predict_client as pc
+                    orig_http = pc._http_sync
+                    pc._http_sync = _forbid_http
+                    try:
+                        from strategy_v5e import EntryIntent
+                        intent = EntryIntent(
+                            "BTC-15M", slug, "BTC", "15m", "up", 1, 0.60, 2.5, 1.50,
+                            0.68, 8.0, 0.60, 0.62, 0.0, 1.0, "{}",
+                        )
+                        meta = {"price": 0.60, "shares": 2.5, "notional_usd": 1.50, "salt": 101, "expiration": en_ms // 1000 + 60}
+                        await bot._submit_live_order((oh, {"data": {}}, meta, intent, ws, now_ms))
+                    finally:
+                        pc._http_sync = orig_http
+
+                    self.assertFalse(http_sent)
+                    row = bot.ledger.get_order(oh)
+                    assert row is not None
+                    self.assertEqual(row["status"], "cancelled")
+                    self.assertEqual(row["cancel_source"], "before_send")
+                    self.assertEqual(len(bot.ledger.active_orders("live")), 0)
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_cancelling_oids_prevents_concurrent_duplicate_remove_orders(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                try:
+                    now_ms = bot.now_ms()
+                    spec = ALL_SPECS["BTC-15M"]
+                    st_ms, en_ms = spec.current_window(now_ms)
+                    slug = spec.slug_of(st_ms)
+                    bot.windows["BTC-15M"] = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug)
+                    bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, None, False, now_ms)
+                    oh = "0x" + "b" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh, salt=201, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms - 16_000, expiry_ms=en_ms + 60_000, model_p_at_place=0.68,
+                        edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh, order_id="oid-dup-guard", status="open", now_ms=now_ms - 16_000)
+
+                    entered = asyncio.Event()
+                    release = asyncio.Event()
+                    calls: list[list[str]] = []
+
+                    async def _slow_rm(ids: list[str]) -> dict[str, list[str]]:
+                        calls.append(list(ids))
+                        entered.set()
+                        await release.wait()
+                        return {"removed": list(ids), "noop": []}
+
+                    bot.api.remove_orders = _slow_rm  # type: ignore[method-assign]
+
+                    # 1) First cancel enters HTTP and holds oid in `_cancelling_oids`
+                    await bot.step_keys(["BTC-15M"], allow_place=False, wait_submits=False)
+                    await asyncio.wait_for(entered.wait(), timeout=0.5)
+                    self.assertIn("oid-dup-guard", bot._cancelling_oids)
+
+                    # 2) Concurrent `cancel_all_open` AND direct `_cancel_single_live_oid` MUST NOT double-fire!
+                    await bot.cancel_all_open("并发全撤测试")
+                    snap = bot.ledger.get_order(oh)
+                    assert snap is not None
+                    res2 = await bot._cancel_single_live_oid(snap, "retry", "并发重试测试", now_ms + 3_000)
+                    self.assertFalse(res2)
+                    self.assertEqual(len(calls), 1)
+
+                    # 3) Release first cancel -> `_cancelling_oids` cleanly emptied
+                    release.set()
+                    if bot._inflight_cancels:
+                        await asyncio.wait_for(asyncio.gather(*list(bot._inflight_cancels)), timeout=1.0)
+                    self.assertNotIn("oid-dup-guard", bot._cancelling_oids)
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_discover_market_falls_back_to_get_market_when_category_incomplete(self) -> None:
+        async def _run() -> None:
+            from predict_client import PredictApi
+            api = PredictApi("https://api.predict.fun/v1", api_key="k")
+            try:
+                # Category omits isNegRisk, isYieldBearing, feeRateBps and startPrice!
+                async def _mock_cat(_slug: str) -> dict[str, Any]:
+                    return {
+                        "success": True,
+                        "data": {
+                            "markets": [{
+                                "id": "777",
+                                "conditionId": "0x" + "c" * 64,
+                                "question": "BTC 15m",
+                                "status": "REGISTERED",
+                                "outcomes": [
+                                    {"name": "Up", "indexSet": 1},
+                                    {"name": "Down", "indexSet": 2},
+                                ],
+                            }]
+                        },
+                    }
+
+                async def _mock_mkt(mid: str) -> dict[str, Any]:
+                    self.assertEqual(mid, "777")
+                    return {
+                        "id": "777",
+                        "conditionId": "0x" + "c" * 64,
+                        "question": "BTC 15m",
+                        "status": "REGISTERED",
+                        "tradingStatus": "OPEN",
+                        "feeRateBps": 150,
+                        "isNegRisk": True,
+                        "isYieldBearing": True,
+                        "startPrice": 88_888.5,
+                        "outcomes": [
+                            {"name": "Up", "indexSet": 1, "onChainId": "111"},
+                            {"name": "Down", "indexSet": 2, "onChainId": "222"},
+                        ],
+                    }
+
+                api.get_category = _mock_cat  # type: ignore[method-assign]
+                api.get_market = _mock_mkt  # type: ignore[method-assign]
+                meta = await api.discover_market("btc-updown-15m-1700000100", 1_700_000_200_000)
+                assert meta is not None
+                self.assertTrue(meta.neg_risk)
+                self.assertTrue(meta.yield_bearing)
+                self.assertEqual(meta.fee_bps, 150)
+                self.assertEqual(meta.up_token, "111")
+                self.assertEqual(meta.down_token, "222")
+                self.assertAlmostEqual(meta.start_price or 0.0, 88_888.5, places=2)
+            finally:
+                api.close()
+
+        asyncio.run(_run())
+
+    def test_closed_or_paused_market_status_blocks_quoting(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                try:
+                    spec = ALL_SPECS["BTC-15M"]
+                    st_ms = 1_700_000_100_000 - (1_700_000_100_000 % 900_000)
+                    en_ms = st_ms + 900_000
+                    now_ms = st_ms + 60_000
+                    bot.now_ms = lambda: now_ms  # type: ignore[method-assign]
+                    slug = spec.slug_of(st_ms)
+                    ws = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug)
+                    ws.meta = MarketMeta(
+                        market_id="m-closed", slug=slug, condition_id="0x" + "1" * 64, question="q",
+                        status="RESOLVED", trading_status="CLOSED", fee_bps=200, neg_risk=False,
+                        yield_bearing=False, up_token="1", down_token="2", up_index_set=1,
+                        down_index_set=2, up_is_first=True, start_price=50_000.0,
+                        resolved_outcome="up", fetched_ms=now_ms,
+                    )
+                    ws.line = 50_000.0
+                    ws.book = OrderBook("m-closed", ((0.55, 100.0),), ((0.57, 100.0),), now_ms, "ws")
+                    ws.l1_state.update(ws.book, now_ms)
+                    bot.windows["BTC-15M"] = ws
+                    bot.ledger.upsert_market(slug, "m-closed", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+                    from feeds import SpotTick
+                    from pricing_v5e import MultiScaleVol
+                    bot.spot.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_250.0, 50_252.0, 50_251.0, now_ms, 1.0, 1.0)
+                    bot.vol_multi["BTCUSDT"] = MultiScaleVol(0.55, 0.55, 0.55, 0.55)
+                    bot.deribit.quotes["BTC"] = type("Q", (), {"atm_iv": 0.60, "ts_ms": now_ms})()  # type: ignore[assignment]
+
+                    await bot.step_keys(["BTC-15M"], allow_place=True, wait_submits=True)
+                    self.assertEqual(len(bot.ledger.active_orders("paper")), 0)
+                    self.assertIn("非开盘态", ws.last_status_note)
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_predict_ws_type_r_refusal_unsubscribes_and_schedules_retry(self) -> None:
+        from feeds import PredictOrderbookWS
+        ws = PredictOrderbookWS("wss://ws.predict.fun/ws", "k", on_book=lambda *_a: None)
+        ws.subscribed.add("m999")
+        ws._pending_req[7] = ("subscribe", "m999")
+        ws.wake.clear()
+        ws.handle_response({"type": "R", "requestId": 7, "success": False, "error": {"code": "RATE_LIMIT", "message": "slow down"}})
+        self.assertNotIn("m999", ws.subscribed)
+        self.assertIn("m999", ws._refused_until)
+        self.assertTrue(ws.wake.is_set())
+
+    def test_chain_ops_revert_decoder_200_pages_dedup_and_mainnet_lock(self) -> None:
+        from chain_ops import AutoRedeemer, _rpc_err_text
+        # 1) Custom error selector decoding (both data field and BNB client inline message format)
+        txt1 = _rpc_err_text({"message": "execution reverted", "data": "0xcd7769ff"})
+        self.assertIn("NotApprovedForAll", txt1)
+        txt2 = _rpc_err_text({"message": "execution reverted: 0x03dee4c500000000"})
+        self.assertIn("ERC1155InsufficientBalance", txt2)
+        self.assertEqual(AutoRedeemer.POSITIONS_MAX_PAGES, 200)
+
+        # 2) Only BNB Mainnet (56) allowed; testnet 97 rejected
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                _make_cfg(Path(td), {"CHAIN_ID": "97"})
+
+        # 3) AutoRedeemer deduplicates duplicate /positions rows and passes max_pages=200
+        async def _run_rdm() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                ld = Ledger(Path(td) / "data")
+                seen_pages: list[int] = []
+
+                class _FakeApi:
+                    async def get_positions(self, max_pages: int = 20) -> tuple[list[dict[str, Any]], bool]:
+                        seen_pages.append(max_pages)
+                        row = {"market": {"id": "m1", "title": "BTC"}, "outcome": {"indexSet": 1}, "amount": str(2 * 10**18)}
+                        return [row, dict(row)], True  # duplicate row from cursor pagination!
+
+                    async def get_market(self, _mid: str) -> dict[str, Any]:
+                        return {
+                            "id": "m1", "status": "RESOLVED", "conditionId": "0x" + "1" * 64,
+                            "isNegRisk": False, "isYieldBearing": False,
+                            "outcomes": [{"name": "Up", "indexSet": 1, "status": "WON"}, {"name": "Down", "indexSet": 2, "status": "LOST"}],
+                        }
+
+                class _FakeChain:
+                    wallet = type("W", (), {"signer": "0x" + "1" * 40})()
+                    async def bnb_balance(self) -> int:
+                        return 10**16
+
+                try:
+                    rdm = AutoRedeemer(_FakeApi(), _FakeChain(), ld, min_usd=1.0)  # type: ignore[arg-type]
+                    res = await rdm.run_pass(1_700_000_500_000, dry_run=True)
+                    self.assertEqual(seen_pages, [200])
+                    # Duplicate row counted ONCE (not twice!)
+                    self.assertEqual(res["claimable"], 1)
+                finally:
+                    ld.close()
+
+        asyncio.run(_run_rdm())
+
+
+if __name__ == "__main__":
+    unittest.main()

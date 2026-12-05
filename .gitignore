@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+data/
+logs/
+*.log
+*.tar.gz
+*.zip
+.DS_Store
+Thumbs.db
