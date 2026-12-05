@@ -128,6 +128,9 @@ class V5ELiveBot:
     CANCEL_BATCH_SIZE = 50
     LIVE_SYNC_INTERVAL_S = 0.5
     LIVE_NEW_ORDER_GRACE_MS = 600
+    UNKNOWN_404_MIN_CHECKS = 6
+    UNKNOWN_404_SPAN_MS = 15_000
+    UNKNOWN_404_MIN_AGE_MS = 20_000
 
     def __init__(self, cfg: Config, *, force_wallet_for_cli: bool = False):
         self.cfg = cfg
@@ -196,6 +199,7 @@ class V5ELiveBot:
         self._cancelling_oids: set[str] = set()
         self._cancelling_hashes: set[str] = set()
         self._cancel_on_submit: dict[str, tuple[str, str]] = {}
+        self._order_404_state: dict[str, tuple[int, int]] = {}
         self._late_check_stage: dict[str, int] = {}
         self._settle_retry_at: dict[str, float] = {}
         self._paper_seq: int = 0
@@ -1044,7 +1048,9 @@ class V5ELiveBot:
                 now_ms=now_ms,
             )
 
-    async def _reconcile_live_order(self, order: dict[str, Any], now_ms: int) -> None:
+    async def _reconcile_live_order(
+        self, order: dict[str, Any], now_ms: int, *, open_list_complete: bool = False
+    ) -> None:
         ohash = str(order["order_hash"]).lower()
         try:
             row = await self.api.get_order_by_hash(ohash)
@@ -1052,12 +1058,44 @@ class V5ELiveBot:
             LOG.debug("查询订单 %s 失败: %s", ohash[:12], err)
             return
         if row is None:
+            st_cur = str(order.get("status") or "")
             c_ms = int(order.get("cancelled_ms") or 0)
-            if str(order.get("status")) == "cancelled_pending_check" and c_ms > 0 and (now_ms - c_ms) >= LATE_FILL_MS:
+            if st_cur == "cancelled_pending_check" and c_ms > 0 and (now_ms - c_ms) >= LATE_FILL_MS:
+                self._order_404_state.pop(ohash, None)
                 self.ledger.update_order(ohash, status="final", final_checked_ms=now_ms, event="reconciled", now_ms=now_ms)
             elif now_ms > int(order["expiry_ms"]) + 120_000:
+                self._order_404_state.pop(ohash, None)
                 self.ledger.update_order(ohash, status="not_found", final_checked_ms=now_ms, event="not_found", now_ms=now_ms)
+            elif (
+                open_list_complete
+                and not order.get("order_id")
+                and ohash not in self._inflight_submit_hashes
+                and st_cur in ("prepared", "unknown", "cancelling")
+            ):
+                # Predict NEVER returns 404 for a filled/cancelled order that existed on its engine.
+                # After >=6 consecutive 404s across >=15s (and >=20s since creation) + absent from complete OPEN list,
+                # confirm unsent and release the market slot so a transient timeout cannot freeze a coin for 15 minutes!
+                cnt, first_ms = self._order_404_state.get(ohash, (0, now_ms))
+                cnt += 1
+                self._order_404_state[ohash] = (cnt, first_ms)
+                age_ms = now_ms - int(order.get("created_ms") or now_ms)
+                if (
+                    cnt >= self.UNKNOWN_404_MIN_CHECKS
+                    and (now_ms - first_ms) >= self.UNKNOWN_404_SPAN_MS
+                    and age_ms >= self.UNKNOWN_404_MIN_AGE_MS
+                ):
+                    self._order_404_state.pop(ohash, None)
+                    self.ledger.update_order(
+                        ohash, status="not_found", final_checked_ms=now_ms,
+                        error=f"连续{cnt}次404确认交易所未收到该单(自动释放)",
+                        event="not_found", now_ms=now_ms,
+                    )
+                    LOG.warning(
+                        "[LIVE 未知单404自动释放] %s hash=%s 连续%d次404(%.1fs)且开放列表无此单，确认未入簿并释放槽位",
+                        order["spec_key"], ohash[:12], cnt, (now_ms - first_ms) / 1000.0,
+                    )
             return
+        self._order_404_state.pop(ohash, None)
         self._apply_live_order_row(order, row, now_ms)
 
     async def cleanup_startup_orphan_orders(self) -> dict[str, int]:
@@ -1636,7 +1674,14 @@ class V5ELiveBot:
                 self._late_check_stage[oh] = stage
 
         if need_detail:
-            await asyncio.gather(*(self._reconcile_live_order(o, now_ms) for o in need_detail.values()), return_exceptions=True)
+            open_complete = (open_rows is not None and complete) if active else False
+            await asyncio.gather(
+                *(
+                    self._reconcile_live_order(o, now_ms, open_list_complete=open_complete)
+                    for o in need_detail.values()
+                ),
+                return_exceptions=True,
+            )
         self._refresh_active_keys()
 
     async def sync_live_orders_loop(self) -> None:

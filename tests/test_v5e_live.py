@@ -1486,6 +1486,66 @@ class TestAuditRegressionGuards(unittest.TestCase):
 
         asyncio.run(_run_rdm())
 
+    def test_idle_session_recycle_and_unknown_order_404_fast_self_heal(self) -> None:
+        from predict_client import PredictApi
+        # 1) Thread-local Keep-Alive session idle >= 45s MUST proactively recycle to avoid half-open 12s ReadTimeout!
+        api = PredictApi("https://api.predict.fun/v1", api_key="k")
+        try:
+            s1 = api._get_session()
+            if s1 is not None:
+                api._tls.last_used -= (api.SESSION_MAX_IDLE_S + 5.0)
+                s2 = api._get_session()
+                self.assertIsNot(s1, s2)
+        finally:
+            api.close()
+
+        # 2) Stuck no-oid `cancelling`/`unknown` order self-heals to `not_found` after >=6 404s over >=15s & >=20s age!
+        async def _run_heal() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BNB-15M"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                try:
+                    t0 = 1_700_000_500_000
+                    spec = ALL_SPECS["BNB-15M"]
+                    st_ms, en_ms = spec.current_window(t0)
+                    slug = spec.slug_of(st_ms)
+                    bot.ledger.upsert_market(slug, "m-bnb", "BNB-15M", "BNB", "15m", st_ms, en_ms, 450.0, True, t0)
+                    oh = "0x" + "3" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh, salt=303, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m-bnb", spec_key="BNB-15M", asset="BNB", tf="15m",
+                        start_ms=st_ms, side="down", price=0.54, shares=1.89, notional_u=1.02,
+                        created_ms=t0, expiry_ms=en_ms + 60_000, model_p_at_place=0.59,
+                        edge_at_place_c=5.0, placed_bid=0.54, placed_ask=0.56, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh, status="cancelling", error="Read timed out", now_ms=t0 + 8_000)
+
+                    async def _mock_404(_h: str, **_kw: Any) -> dict[str, Any] | None:
+                        return None
+
+                    bot.api.get_order_by_hash = _mock_404  # type: ignore[method-assign]
+                    ord_row = bot.ledger.get_order(oh)
+                    assert ord_row is not None
+
+                    # Checks 1..5 inside 12s -> MUST still hold `cancelling` (conservative grace)
+                    for i in range(5):
+                        await bot._reconcile_live_order(ord_row, t0 + 9_000 + i * 2_000, open_list_complete=True)
+                    r_mid = bot.ledger.get_order(oh)
+                    assert r_mid is not None
+                    self.assertEqual(r_mid["status"], "cancelling")
+
+                    # Check 6 at t0 + 25s (span 16s >= 15s, age 25s >= 20s) -> MUST auto-release to `not_found`!
+                    await bot._reconcile_live_order(ord_row, t0 + 25_000, open_list_complete=True)
+                    r_done = bot.ledger.get_order(oh)
+                    assert r_done is not None
+                    self.assertEqual(r_done["status"], "not_found")
+                    self.assertEqual(len(bot.ledger.active_orders("live")), 0)
+                finally:
+                    bot.close()
+
+        asyncio.run(_run_heal())
+
 
 if __name__ == "__main__":
     unittest.main()

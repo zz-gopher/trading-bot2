@@ -18,6 +18,7 @@ import contextlib
 import decimal
 import json
 import random
+import socket
 import threading
 import time
 import urllib.error
@@ -115,11 +116,31 @@ class OrderNotSent(OrderRejected):
     """Aborted locally inside the send gate before HTTP bytes were transmitted."""
 
 
+def _tcp_keepalive_options() -> list[tuple[int, int, int]]:
+    opts: list[tuple[int, int, int]] = [
+        (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+        (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+    ]
+    if hasattr(socket, "TCP_KEEPIDLE"):
+        opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15))
+    if hasattr(socket, "TCP_KEEPINTVL"):
+        opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5))
+    if hasattr(socket, "TCP_KEEPCNT"):
+        opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3))
+    return opts
+
+
 def _make_keepalive_session(pool_connections: int = 4, pool_maxsize: int = 4) -> Any:
-    if _requests is None:
+    if _requests is None or _HTTPAdapter is None:
         return None
     sess = _requests.Session()
-    adapter = _HTTPAdapter(pool_connections=pool_connections, pool_maxsize=pool_maxsize, max_retries=0)
+
+    class _KeepAliveAdapter(_HTTPAdapter):  # type: ignore[valid-type, misc]
+        def init_poolmanager(self, *args: Any, **kwargs: Any) -> Any:
+            kwargs["socket_options"] = _tcp_keepalive_options()
+            return super().init_poolmanager(*args, **kwargs)
+
+    adapter = _KeepAliveAdapter(pool_connections=pool_connections, pool_maxsize=pool_maxsize, max_retries=0)
     sess.mount("https://", adapter)
     sess.mount("http://", adapter)
     return sess
@@ -640,8 +661,10 @@ def _http_sync(
                 )
                 break
             except Exception as exc:
+                # Always recycle the thread-local session after ANY transport/timeout error so a half-open
+                # or unread HTTP/1.1 socket never poisons subsequent orders/cancels!
+                sess = reset_fn()
                 if attempt == 0 and allow_stale_retry and _is_stale_keepalive_error(exc):
-                    sess = reset_fn()
                     if sess is not None:
                         continue
                 raise ApiError(f"网络错误: {exc}") from None
@@ -680,6 +703,7 @@ class PredictApi:
     WRITE_WORKERS = 6
     CANCEL_WORKERS = 4
     BACKOFF_SECONDS = 20.0
+    SESSION_MAX_IDLE_S = 45.0  # Proactively recycle idle Keep-Alive sockets before Cloudflare/ALB half-open drop!
 
     def __init__(self, base: str, api_key: str = "", wallet: Wallet | None = None):
         self.base = base.rstrip("/")
@@ -704,12 +728,18 @@ class PredictApi:
     def _get_session(self) -> Any:
         if _requests is None:
             return None
+        now_m = time.monotonic()
         sess = getattr(self._tls, "session", None)
-        if sess is None:
+        last_used = float(getattr(self._tls, "last_used", 0.0) or 0.0)
+        if sess is not None and last_used > 0.0 and (now_m - last_used) >= self.SESSION_MAX_IDLE_S:
+            sess = self._reset_session()
+        elif sess is None:
             sess = _make_keepalive_session(pool_connections=2, pool_maxsize=4)
             self._tls.session = sess
-            with self._sessions_lock:
-                self._sessions.append(sess)
+            if sess is not None:
+                with self._sessions_lock:
+                    self._sessions.append(sess)
+        self._tls.last_used = now_m
         return sess
 
     def _reset_session(self) -> Any:
@@ -722,6 +752,7 @@ class PredictApi:
                     self._sessions.remove(old)
         sess = _make_keepalive_session(pool_connections=2, pool_maxsize=4)
         self._tls.session = sess
+        self._tls.last_used = time.monotonic()
         if sess is not None:
             with self._sessions_lock:
                 self._sessions.append(sess)
@@ -957,7 +988,7 @@ class PredictApi:
     # --- Authenticated Trading Calls ---
     async def create_order(self, body: dict, *, before_send: Callable[[], str] | None = None) -> dict[str, str]:
         try:
-            ans = await self.authed("POST", "/orders", body, timeout=12.0, priority=True, before_send=before_send)
+            ans = await self.authed("POST", "/orders", body, timeout=8.0, priority=True, before_send=before_send)
         except OrderNotSent:
             raise
         except ApiError as err:
