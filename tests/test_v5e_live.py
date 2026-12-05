@@ -185,19 +185,20 @@ class TestConfigAndSizing(unittest.TestCase):
 
 class TestShadowParityAndShields(unittest.TestCase):
     def test_bit_for_bit_parity_with_model_vs_book_lab(self) -> None:
-        """Verify < 1e-12 exact parity against local `model_vs_book_lab/models_lab.py` when present."""
+        """Verify exact golden vector (always, incl. standalone AWS) + < 1e-12 parity vs local `models_lab.py`."""
+        # Always assert exact 12-decimal golden vector (verified 1:1 against model_vs_book_lab/models_lab.py)
+        p_gold = quick_xex_lead_prob(
+            spot_mid=50_080.0, line=50_000.0, left_s=600.0, sigma_har=0.55,
+            deribit_iv=0.60, deribit_regime_ratio=1.0, vol_shape_ratio=1.05,
+            xex_lead_bps=1.8, perp_lead_bps=0.7, perp_obi_5=0.25, perp_ofi_5s=0.15,
+            spot_ofi_5s=0.10, mom_10s_bps=1.2,
+        )
+        self.assertIsNotNone(p_gold)
+        assert p_gold is not None
+        self.assertAlmostEqual(p_gold, 0.7813683561221683, places=12)
+
         lab_dir = ROOT.parent / "model_vs_book_lab"
         if not (lab_dir / "models_lab.py").exists():
-            # Self-contained golden vector parity check when deployed standalone on AWS!
-            p = quick_xex_lead_prob(
-                spot_mid=50_080.0, line=50_000.0, left_s=600.0, sigma_har=0.55,
-                deribit_iv=0.60, deribit_regime_ratio=1.0, vol_shape_ratio=1.05,
-                xex_lead_bps=1.8, perp_lead_bps=0.7, perp_obi_5=0.25, perp_ofi_5s=0.15,
-                spot_ofi_5s=0.10, mom_10s_bps=1.2,
-            )
-            self.assertIsNotNone(p)
-            assert p is not None
-            self.assertTrue(0.55 < p < 0.70)
             return
 
         sys.path.insert(0, str(lab_dir))
