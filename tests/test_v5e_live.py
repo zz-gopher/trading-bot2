@@ -351,9 +351,53 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             self.assertIsNotNone(intent, note)
             assert intent is not None
             self.assertEqual(intent.side, "up")
-            self.assertAlmostEqual(intent.price, 0.60)
+            # 2c spread (60/62c) with strong edge -> mild +1c improve to 61c (strictly <= ask1 - 1c)
+            self.assertAlmostEqual(intent.price, 0.61)
             self.assertGreaterEqual(intent.notional_u, 1.50 - 1e-6)
             self.assertLessEqual(intent.notional_u, 1.52)
+
+            # Verify all 5 mild +1c improve / fallback boundary cases:
+            # 1) 1c spread (60/61c) -> stays pure Bid1 (60c), never crosses ask1
+            ctx_sp1 = _make_ctx(now_ms=now_ms, spot_mid=50_250.0, up_bid=0.60, up_ask=0.61)
+            it_sp1, n_sp1 = evaluate_v5e_entry(
+                cfg, ctx_sp1, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0,
+            )
+            self.assertIsNotNone(it_sp1, n_sp1)
+            assert it_sp1 is not None
+            self.assertAlmostEqual(it_sp1.price, 0.60)
+            # 2) 4c spread (60/64c) with p_up=0.70 -> improves strictly +1c to 61c (NOT jumping to 63c)
+            ctx_sp4 = _make_ctx(now_ms=now_ms, spot_mid=50_250.0, up_bid=0.60, up_ask=0.64)
+            it_sp4, n_sp4 = evaluate_v5e_entry(
+                cfg, ctx_sp4, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.70,
+            )
+            self.assertIsNotNone(it_sp4, n_sp4)
+            assert it_sp4 is not None
+            self.assertAlmostEqual(it_sp4.price, 0.61)
+            self.assertAlmostEqual(it_sp4.edge_c, 9.0, places=4)
+            # 3) 2c spread (60/62c) with p_up=0.645 (bid1 edge 4.5c >= 4c, improved edge 3.5c < 4c) -> falls back to 60c!
+            it_fb, n_fb = evaluate_v5e_entry(
+                cfg, ctx_btc, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.645,
+            )
+            self.assertIsNotNone(it_fb, n_fb)
+            assert it_fb is not None
+            self.assertAlmostEqual(it_fb.price, 0.60)
+            self.assertAlmostEqual(it_fb.edge_c, 4.5, places=4)
+            # 4) 2c spread at MAX_PRICE boundary (95/97c) with p_up=0.995 -> px_imp=96c > 95c -> falls back to 95c!
+            ctx_cap = _make_ctx(now_ms=now_ms, spot_mid=50_250.0, up_bid=0.95, up_ask=0.97)
+            it_cap, n_cap = evaluate_v5e_entry(
+                cfg, ctx_cap, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.995,
+            )
+            self.assertIsNotNone(it_cap, n_cap)
+            assert it_cap is not None
+            self.assertAlmostEqual(it_cap.price, 0.95)
 
             # 2 fills reached -> blocked!
             it2, n2 = evaluate_v5e_entry(

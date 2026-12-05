@@ -602,9 +602,11 @@ class V5ELiveBot:
                 )
             elif db_row is not None and not db_row.get("order_id"):
                 self.ledger.update_order(oh_low, order_id=oid, place_rtt_ms=place_rtt, active_ms=t_done, now_ms=t_done)
+            p_bid = getattr(intent, "placed_bid", None)
+            imp_tag = " [+1¢抢队首]" if (p_bid is not None and meta["price"] > float(p_bid) + 1e-4) else ""
             LOG.info(
-                "[LIVE 挂单] #%s %s 买%s %.4f份 @ %.0f¢ ($%.2f | edge=%+.1f¢ | left=%.0fs | %dms)",
-                oid, ws.spec.key, intent.side.upper(), meta["shares"], meta["price"] * 100,
+                "[LIVE 挂单] #%s %s 买%s %.4f份 @ %.0f¢%s ($%.2f | edge=%+.1f¢ | left=%.0fs | %dms)",
+                oid, ws.spec.key, intent.side.upper(), meta["shares"], meta["price"] * 100, imp_tag,
                 meta["notional_usd"], intent.edge_c, (ws.end_ms - now_ms) / 1000.0, place_rtt,
             )
             armed = self._cancel_on_submit.pop(oh_low, None)
@@ -2273,7 +2275,7 @@ def compare_live_vs_shadow(live_db: Path, shadow_db: Path, track: str = "fast_vp
         t0, t1 = int(lfills[0]["fill_ms"]) - 60_000, int(lfills[-1]["fill_ms"]) + 60_000
         l_slugs = {str(r["slug"]) for r in lfills}
         s_rows = scon.execute(
-            "SELECT slug, spec_key, side, fill_ms, price, slip_at_fill_c, markout_5s_c, markout_30s_c, edge_real_c, outcome "
+            "SELECT slug, spec_key, side, fill_ms, price, slip_at_fill_c, markout_5s_c, markout_30s_c, realized_edge_c, outcome "
             "FROM shadow_orders WHERE strategy_id=? AND track=? AND status='FILLED' AND fill_ms BETWEEN ? AND ?",
             (STRATEGY_ID, track, t0, t1),
         ).fetchall()
@@ -2289,7 +2291,7 @@ def compare_live_vs_shadow(live_db: Path, shadow_db: Path, track: str = "fast_vp
         l_hard = sum(int(r["is_hard_fill"] or 0) for r in lfills)
         l_pnl = sum(float(r["realized_pnl_u"] or 0.0) for r in lfills if r["realized_pnl_u"] is not None)
 
-        s_edges = [float(r["edge_real_c"]) for r in s_rows if r["edge_real_c"] is not None]
+        s_edges = [float(r["realized_edge_c"]) for r in s_rows if r["realized_edge_c"] is not None]
         s_mo5 = [float(r["markout_5s_c"]) for r in s_rows if r["markout_5s_c"] is not None]
         s_slugs = {str(r["slug"]) for r in s_rows}
         overlap = len(l_slugs & s_slugs)
