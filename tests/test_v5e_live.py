@@ -1817,6 +1817,103 @@ class TestAuditRegressionGuards(unittest.TestCase):
             assert sig is not None
             self.assertEqual(sig.source, "spot_shield")
 
+    def test_fast_entry_bypass_triggers_coalesce_and_xex_lag_monitors(self) -> None:
+        from feeds import SpotTick
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MODE": "paper", "MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                try:
+                    spec = ALL_SPECS["BTC-15M"]
+                    t0 = 1_700_000_300_000
+                    st_ms, en_ms = spec.current_window(t0)
+                    slug = spec.slug_of(st_ms)
+                    ws = WindowState(
+                        spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug,
+                        meta=MarketMeta(
+                            market_id="m-fast", slug=slug, condition_id="0xcond", question="BTC 15m",
+                            status="REGISTERED", trading_status="OPEN", fee_bps=200,
+                            neg_risk=False, yield_bearing=True, up_token="u", down_token="d",
+                            up_index_set=1, down_index_set=2, up_is_first=True,
+                            start_price=50_000.0, resolved_outcome=None, fetched_ms=t0,
+                        ),
+                        line=50_000.0, line_is_oracle=True,
+                    )
+                    bot.windows["BTC-15M"] = ws
+                    bot.market_id_to_key["m-fast"] = "BTC-15M"
+
+                    # 1) Initial book snapshot -> BBO changed from None -> triggers fast entry!
+                    bot._on_ws_book("m-fast", ((0.60, 100.0),), ((0.61, 100.0),), t0)
+                    self.assertIn("BTC-15M", bot._force_entry_keys)
+                    self.assertTrue(bot.express_event.is_set())
+                    bot._force_entry_keys.clear()
+                    bot.express_event.clear()
+
+                    # 2) Size-only book update at same 0.60/0.61 prices -> MUST NOT trigger fast entry!
+                    bot._on_ws_book("m-fast", ((0.60, 250.0),), ((0.61, 80.0),), t0 + 50)
+                    self.assertNotIn("BTC-15M", bot._force_entry_keys)
+
+                    # 3) Ask widens 0.61 -> 0.62 (2c spread opens!) -> triggers fast entry immediately!
+                    bot._on_ws_book("m-fast", ((0.60, 250.0),), ((0.62, 80.0),), t0 + 60)
+                    self.assertIn("BTC-15M", bot._force_entry_keys)
+                    bot._force_entry_keys.clear()
+
+                    # 4) 20ms burst coalesce: another BBO price change 5ms later MUST be coalesced!
+                    bot._on_ws_book("m-fast", ((0.60, 250.0),), ((0.63, 80.0),), t0 + 65)
+                    self.assertNotIn("BTC-15M", bot._force_entry_keys)
+                    # After >= 20ms -> triggers again!
+                    bot._on_ws_book("m-fast", ((0.60, 250.0),), ((0.62, 80.0),), t0 + 85)
+                    self.assertIn("BTC-15M", bot._force_entry_keys)
+                    bot._force_entry_keys.clear()
+
+                    # 5) Spot jump >= 1.5bp triggers fast entry; < 1.5bp does NOT!
+                    bot._last_entry_spot_mid["BTCUSDT"] = 50_000.0
+                    bot._on_spot_tick("BTCUSDT", 50_005.0, t0 + 120)  # +1.0bp < 1.5bp
+                    self.assertNotIn("BTC-15M", bot._force_entry_keys)
+                    bot._on_spot_tick("BTCUSDT", 50_009.0, t0 + 130)  # +1.8bp >= 1.5bp
+                    self.assertIn("BTC-15M", bot._force_entry_keys)
+                    self.assertAlmostEqual(bot._last_entry_spot_mid["BTCUSDT"], 50_009.0)
+                    bot._force_entry_keys.clear()
+
+                    # 6) Perp lead >= 1.5bp triggers fast entry; < 1.5bp does NOT!
+                    bot.spot.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_000.0, 50_000.0, 50_000.0, t0 + 200)
+                    bot.perp._basis_ema["BTCUSDT"] = (0.0, t0 + 200)
+                    bot.perp.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_004.0, 50_004.0, 50_004.0, t0 + 200)  # +0.8bp
+                    bot._on_perp_tick("BTCUSDT", 50_004.0, t0 + 200)
+                    self.assertNotIn("BTC-15M", bot._force_entry_keys)
+                    bot.perp.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_010.0, 50_010.0, 50_010.0, t0 + 225)  # +2.0bp
+                    bot._on_perp_tick("BTCUSDT", 50_010.0, t0 + 225)
+                    self.assertIn("BTC-15M", bot._force_entry_keys)
+                    bot._force_entry_keys.clear()
+
+                    # 7) Depth-only tick MUST NOT trigger fast entry (stays damped by 180ms throttle)
+                    bot._on_depth_tick("BTCUSDT", None, t0 + 260)
+                    self.assertNotIn("BTC-15M", bot._force_entry_keys)
+
+                    # 8) Active order / cooldown / paused suppress fast entry
+                    bot._active_order_keys.add("BTC-15M")
+                    self.assertFalse(bot._try_force_entry("BTC-15M", t0 + 300))
+                    bot._active_order_keys.discard("BTC-15M")
+                    bot._cooldown_until_ms["BTC-15M"] = t0 + 500
+                    self.assertFalse(bot._try_force_entry("BTC-15M", t0 + 400))
+                    bot._cooldown_until_ms.clear()
+                    bot.paused = True
+                    self.assertFalse(bot._try_force_entry("BTC-15M", t0 + 520))
+                    bot.paused = False
+                    self.assertTrue(bot._try_force_entry("BTC-15M", t0 + 540))
+
+                    # 9) OKX & Bybit _EventLagMonitor present and clock-skew invariant
+                    self.assertEqual(bot.xex.bybit_lag_mon.drop_ms, 1_500)
+                    self.assertEqual(bot.xex.okx_lag_mon.drop_ms, 1_500)
+                    # Baseline 100ms clock offset -> 0ms lag; +2000ms backlog -> dropped!
+                    self.assertEqual(bot.xex.okx_lag_mon.observe(1_000_000, 1_000_100), (False, False))
+                    self.assertEqual(bot.xex.okx_lag_mon.observe(1_000_100, 1_002_200), (True, False))
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

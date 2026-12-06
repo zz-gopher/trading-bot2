@@ -133,6 +133,12 @@ class V5ELiveBot:
     UNKNOWN_404_MIN_CHECKS = 6
     UNKNOWN_404_SPAN_MS = 15_000
     UNKNOWN_404_MIN_AGE_MS = 20_000
+    # Pure-engineering fast-entry bypass (zero strategy/parameter change):
+    # avoid sleeping up to 180ms when Predict BBO price changes or Binance spot/perp jumps,
+    # while keeping depth-only ticks damped at 180ms and coalescing bursts at 20ms for t8i.small CPU.
+    FAST_ENTRY_COALESCE_MS = 20
+    FAST_ENTRY_SPOT_MOVE_BPS = 1.5
+    FAST_ENTRY_PERP_LEAD_BPS = 1.5
 
     def __init__(self, cfg: Config, *, force_wallet_for_cli: bool = False):
         self.cfg = cfg
@@ -187,6 +193,8 @@ class V5ELiveBot:
         self._active_order_keys: set[str] = set()
         self._cooldown_until_ms: dict[str, int] = {}
         self._last_entry_ms: dict[str, int] = {}
+        self._last_fast_entry_ms: dict[str, int] = {}
+        self._last_entry_spot_mid: dict[str, float] = {}
         self._last_place_mono: float = 0.0
         self._last_urgent_mono: float = 0.0
         self._place_pending: bool = False
@@ -243,6 +251,23 @@ class V5ELiveBot:
         self.ledger.close()
 
     # --- Millisecond Event Callbacks ---
+    def _try_force_entry(self, key: str, now_ms: int) -> bool:
+        """Bypass 180ms entry sleep on genuine book/spot/perp price moves (20ms burst-coalesced)."""
+        if self.paused or self.draining or self.stop_loss_tripped:
+            return False
+        if key in self._active_order_keys:
+            return False
+        if now_ms < self._cooldown_until_ms.get(key, 0):
+            return False
+        prev_ms = self._last_fast_entry_ms.get(key, 0)
+        if 0 <= (now_ms - prev_ms) < self.FAST_ENTRY_COALESCE_MS:
+            return False
+        self._last_fast_entry_ms[key] = now_ms
+        self.dirty_keys.add(key)
+        self._force_entry_keys.add(key)
+        self.express_event.set()
+        return True
+
     def _mark_symbol_dirty(self, symbol: str) -> None:
         urgent = False
         for spec in self.specs:
@@ -256,12 +281,31 @@ class V5ELiveBot:
     def _on_spot_tick(self, symbol: str, mid: float, ts_ms: int) -> None:
         self.perp.update_spot_ref(symbol, mid, ts_ms)
         self.xex.update_spot_ref(symbol, mid, ts_ms)
+        prev_mid = self._last_entry_spot_mid.get(symbol)
+        if prev_mid is None or prev_mid <= 0.0:
+            if mid > 0.0:
+                self._last_entry_spot_mid[symbol] = mid
+        elif mid > 0.0 and abs(mid - prev_mid) / prev_mid * 10_000.0 >= self.FAST_ENTRY_SPOT_MOVE_BPS:
+            triggered = False
+            for spec in self.specs:
+                if spec.symbol == symbol and self._try_force_entry(spec.key, ts_ms):
+                    triggered = True
+            if triggered:
+                self._last_entry_spot_mid[symbol] = mid
         self._mark_symbol_dirty(symbol)
 
-    def _on_perp_tick(self, symbol: str, _px: float, _ts_ms: int) -> None:
+    def _on_perp_tick(self, symbol: str, _px: float, ts_ms: int) -> None:
+        tk = self.spot.ticks.get(symbol)
+        if tk is not None and tk.mid > 0.0:
+            p_lead = self.perp.lead_bps(symbol, tk.mid, ts_ms)
+            if abs(p_lead) >= self.FAST_ENTRY_PERP_LEAD_BPS:
+                for spec in self.specs:
+                    if spec.symbol == symbol:
+                        self._try_force_entry(spec.key, ts_ms)
         self._mark_symbol_dirty(symbol)
 
     def _on_depth_tick(self, symbol: str, _dm: Any, _ts_ms: int) -> None:
+        # Depth-only ticks intentionally stay damped by ENTRY_THROTTLE_MS (180ms) to avoid perp_obi_5 flicker entries.
         self._mark_symbol_dirty(symbol)
 
     def _on_ext_tick(self, _ex: str, symbol: str, _px: float, ts_ms: int) -> None:
@@ -309,10 +353,22 @@ class V5ELiveBot:
         # Shadow parity (`app.py#L238`): reject transient crossed or one-sided snapshots so L1PullState stays clean!
         if bk.crossed() or not bk.up_bids or not bk.up_asks:
             return
+        bbo_changed = (
+            prev is None
+            or prev.market_id != market_id
+            or prev.best_up_bid is None
+            or prev.best_up_ask is None
+            or bk.best_up_bid is None
+            or bk.best_up_ask is None
+            or abs(bk.best_up_bid[0] - prev.best_up_bid[0]) > 1e-6
+            or abs(bk.best_up_ask[0] - prev.best_up_ask[0]) > 1e-6
+        )
         ws.book = bk
         ws.l1_state.update(bk, now_ms)
         self.dirty_keys.add(key)
         self._book_dirty_keys.add(key)
+        if bbo_changed and self._try_force_entry(key, now_ms):
+            return
         if key in self._active_order_keys or not self._place_pending:
             self.express_event.set()
 
@@ -1372,6 +1428,7 @@ class V5ELiveBot:
                                 ws.last_status_note = "行情/波动率预热中"
                                 continue
                             self._last_entry_ms[key] = now_p
+                            self._last_entry_spot_mid[ctx.symbol] = ctx.spot_mid
                             intent, note = evaluate_v5e_entry(
                                 self.cfg,
                                 ctx,

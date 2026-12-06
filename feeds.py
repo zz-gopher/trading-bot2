@@ -1582,6 +1582,8 @@ class CrossExchangeLeadFeed:
         self.okx_connected = False
         self.bybit_msgs = 0
         self.okx_msgs = 0
+        self.bybit_lag_mon = _EventLagMonitor(drop_ms=1_500, reconnect_ms=3_500, persist_s=2.5)
+        self.okx_lag_mon = _EventLagMonitor(drop_ms=1_500, reconnect_ms=3_500, persist_s=2.5)
 
     def _update_basis_locked(self, ex: str, sym: str, ext_px: float, spot_px: float, ts_ms: int) -> None:
         if ext_px <= 0.0 or spot_px <= 0.0:
@@ -1664,6 +1666,7 @@ class CrossExchangeLeadFeed:
                 backoff = min(backoff * 2, 30.0)
                 continue
             self.bybit_connected = True
+            self.bybit_lag_mon.reset()
             started = time.monotonic()
             n_msgs = 0
             last_ping = time.monotonic()
@@ -1698,6 +1701,16 @@ class CrossExchangeLeadFeed:
                     data = msg.get("data")
                     if not isinstance(data, dict):
                         continue
+                    now_ms = int(time.time() * 1000)
+                    ev_ms = 0
+                    with contextlib.suppress(ValueError, TypeError):
+                        ev_ms = int(msg.get("cts") or msg.get("ts") or 0)
+                    if ev_ms > 0:
+                        stale, need_reconn = self.bybit_lag_mon.observe(ev_ms, now_ms)
+                        if need_reconn:
+                            raise RuntimeError(f"Bybit 永续流积压延迟 {self.bybit_lag_mon.last_lag_ms}ms，强制重连")
+                        if stale:
+                            continue
                     st = l1.setdefault(sym, [0.0, 0.0, 0.0, 0.0])
                     bs = data.get("b")
                     if isinstance(bs, list) and bs:
@@ -1714,7 +1727,7 @@ class CrossExchangeLeadFeed:
                                 st[2], st[3] = p, q
                                 break
                     if st[0] > 0.0 and st[2] > 0.0 and st[0] <= st[2]:
-                        self.on_ext_bbo("bybit", sym, st[0], st[2], int(time.time() * 1000), st[1], st[3])
+                        self.on_ext_bbo("bybit", sym, st[0], st[2], now_ms, st[1], st[3])
                         self.bybit_msgs += 1
             except asyncio.CancelledError:
                 raise
@@ -1748,6 +1761,7 @@ class CrossExchangeLeadFeed:
                 backoff = min(backoff * 2, 30.0)
                 continue
             self.okx_connected = True
+            self.okx_lag_mon.reset()
             started = time.monotonic()
             n_msgs = 0
             last_ping = time.monotonic()
@@ -1780,14 +1794,24 @@ class CrossExchangeLeadFeed:
                     sym = inst_map.get(str(arg.get("instId") or ""))
                     if not sym:
                         continue
+                    now_ms = int(time.time() * 1000)
                     for d in msg["data"]:
+                        ev_ms = 0
+                        with contextlib.suppress(ValueError, TypeError):
+                            ev_ms = int(d.get("ts") or 0)
+                        if ev_ms > 0:
+                            stale, need_reconn = self.okx_lag_mon.observe(ev_ms, now_ms)
+                            if need_reconn:
+                                raise RuntimeError(f"OKX 永续流积压延迟 {self.okx_lag_mon.last_lag_ms}ms，强制重连")
+                            if stale:
+                                continue
                         bs = d.get("bids") or []
                         as_ = d.get("asks") or []
                         if bs and as_:
                             b, bq = float(bs[0][0]), float(bs[0][1])
                             a, aq = float(as_[0][0]), float(as_[0][1])
                             if b > 0.0 and a > 0.0 and b <= a:
-                                self.on_ext_bbo("okx", sym, b, a, int(time.time() * 1000), bq, aq)
+                                self.on_ext_bbo("okx", sym, b, a, now_ms, bq, aq)
                                 self.okx_msgs += 1
             except asyncio.CancelledError:
                 raise
