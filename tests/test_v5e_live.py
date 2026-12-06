@@ -1993,6 +1993,330 @@ class TestAuditRegressionGuards(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_hot_pool_sizing_and_keepalive_warmup(self) -> None:
+        import time
+        import predict_client as pc
+        from predict_client import PredictApi
+
+        async def _run() -> None:
+            api = PredictApi("https://api.predict.fun/v1", api_key="k")
+            self.assertEqual(api.CANCEL_WORKERS, 2)
+            self.assertEqual(api.WRITE_WORKERS, 3)
+
+            calls: list[tuple[str, Any]] = []
+            orig_http = pc._http_sync
+
+            def _fake_http(
+                url: str,
+                payload: Any,
+                timeout: float,
+                headers: dict[str, str],
+                allow_stale_retry: bool = False,
+                get_session: Any = None,
+                reset_session: Any = None,
+                allow_timeout_retry: bool = False,
+                connect_timeout: float | None = None,
+                before_send: Any = None,
+            ) -> str:
+                if get_session is not None:
+                    get_session()
+                calls.append((url, connect_timeout))
+                return '{"success":true}'
+
+            pc._http_sync = _fake_http
+            try:
+                # 1) Cold pools -> warms all 5 hot workers (2 cancel + 3 write)
+                w1 = await api.warm_hot_pools("/markets/123")
+                self.assertEqual(w1, api.CANCEL_WORKERS + api.WRITE_WORKERS)
+                n_after_first = len(calls)
+                self.assertEqual(n_after_first, 5)
+                self.assertTrue(all(u.endswith("/markets/123") and ct == 1.0 for u, ct in calls))
+
+                # 2) Immediately warm again -> all 5 workers are already <25s warm -> 0 extra HTTP!
+                w2 = await api.warm_hot_pools("/markets/123")
+                self.assertEqual(w2, 0)
+                self.assertEqual(len(calls), n_after_first)
+
+                # 3) Under normal 429 cooldown -> warm-up skipped completely!
+                api.blocked_until = time.monotonic() + 20.0
+                w3 = await api.warm_hot_pools("/markets/123", min_idle_s=0.0)
+                self.assertEqual(w3, 0)
+                self.assertEqual(len(calls), n_after_first)
+            finally:
+                pc._http_sync = orig_http
+                api.close()
+
+        asyncio.run(_run())
+
+    def test_cancel_auth_nonblocking_and_429_immune(self) -> None:
+        import base64
+        import time
+        from predict_client import ApiError, PredictApi
+
+        def _make_jwt(exp_ts: int) -> str:
+            hdr = base64.urlsafe_b64encode(b'{"alg":"HS256"}').rstrip(b"=").decode()
+            pld = base64.urlsafe_b64encode(f'{{"exp":{exp_ts}}}'.encode()).rstrip(b"=").decode()
+            return f"{hdr}.{pld}.sig"
+
+        class _FakeWallet:
+            maker = "0x" + "a" * 40
+
+            def sign_text(self, message: str) -> str:
+                return "0x" + "b" * 130
+
+        async def _run() -> None:
+            api = PredictApi("https://api.predict.fun/v1", api_key="k", wallet=_FakeWallet())  # type: ignore[arg-type]
+            seen: list[tuple[str, bool]] = []
+            fresh_jwt = _make_jwt(int(time.time()) + 3600)
+
+            async def _fake_call(
+                method: str,
+                path: str,
+                payload: dict[str, Any] | None = None,
+                timeout: float = 12.0,
+                priority: bool = False,
+                include_auth: bool = True,
+                before_send: Any = None,
+                connect_timeout: float | None = None,
+                bypass_cooldown: bool = False,
+            ) -> Any:
+                use_cancel_lane = (path == "/orders/remove") or bypass_cooldown
+                if api.cooldown_left(is_cancel=use_cancel_lane) > 0:
+                    raise ApiError("Predict 限流冷却中", status=429, retry_after=20.0)
+                seen.append((path, bypass_cooldown))
+                if path == "/auth/message":
+                    return {"data": {"message": "hello"}}
+                if path == "/auth":
+                    return {"data": {"token": fresh_jwt}}
+                if path == "/orders/remove":
+                    ids = (payload or {}).get("data", {}).get("ids", [])
+                    return {"success": True, "data": {"removed": ids, "noop": []}}
+                return {"success": True, "data": {}}
+
+            api.call = _fake_call  # type: ignore[method-assign]
+            try:
+                # Case A: JWT has 180s left (inside 300s soft window, > 30s hard margin) AND normal 429 active!
+                # Urgent cancel MUST proceed immediately without calling /auth/message or tripping 429!
+                api.jwt = _make_jwt(int(time.time()) + 180)
+                api.jwt_exp = int(time.time()) + 180
+                api.blocked_until = time.monotonic() + 20.0
+                res_a = await api.remove_orders(["ord-1"])
+                self.assertEqual(res_a["removed"], ["ord-1"])
+                self.assertEqual(seen, [("/orders/remove", False)])
+
+                # Case B: Same 180s TTL, NO 429 -> cancel flies out immediately AND background refresh updates JWT!
+                seen.clear()
+                api.blocked_until = 0.0
+                res_b = await api.remove_orders(["ord-2"])
+                self.assertEqual(res_b["removed"], ["ord-2"])
+                self.assertEqual(seen[0], ("/orders/remove", False))
+                if api._bg_auth_task is not None:
+                    await api._bg_auth_task
+                self.assertEqual(api.jwt, fresh_jwt)
+                self.assertIn(("/auth/message", False), seen)
+                self.assertIn(("/auth", False), seen)
+
+                # Case C: Emergency (< 10s left) even during 20s normal 429 -> cancel auth uses bypass_cooldown=True!
+                seen.clear()
+                api.jwt = _make_jwt(int(time.time()) + 10)
+                api.jwt_exp = int(time.time()) + 10
+                api.blocked_until = time.monotonic() + 20.0
+                res_c = await api.remove_orders(["ord-3"])
+                self.assertEqual(res_c["removed"], ["ord-3"])
+                self.assertEqual(
+                    seen,
+                    [("/auth/message", True), ("/auth", True), ("/orders/remove", False)],
+                )
+
+                # Case D: Normal (non-cancel) authed call with 180s TTL during 20s 429 still respects 429!
+                seen.clear()
+                api.jwt = _make_jwt(int(time.time()) + 180)
+                api.jwt_exp = int(time.time()) + 180
+                api.blocked_until = time.monotonic() + 20.0
+                with self.assertRaises(ApiError) as ctx_err:
+                    await api.authed("GET", "/orders/open")
+                self.assertEqual(ctx_err.exception.status, 429)
+                self.assertEqual(seen, [])
+            finally:
+                api.close()
+
+        asyncio.run(_run())
+
+    def test_cancel_timeout_retry_create_timeout_and_worker_before_send(self) -> None:
+        import time
+        import predict_client as pc
+        from predict_client import ApiError, OrderNotSent, PredictApi
+
+        class _FakeResp:
+            def __init__(self, text: str, status_code: int = 200):
+                self.text = text
+                self.status_code = status_code
+                self.headers: dict[str, str] = {}
+
+        class _FakeSess:
+            def __init__(self, outcomes: list[Any]):
+                self.outcomes = outcomes
+                self.calls: list[tuple[str, str, Any]] = []
+
+            def request(self, method: str, url: str, **kwargs: Any) -> Any:
+                self.calls.append((method, url, kwargs.get("timeout")))
+                item = self.outcomes.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+            def close(self) -> None:
+                pass
+
+        # 1) remove_orders: (1.0, 1.5) timeout + 1x automatic retry after session reset on ReadTimeout!
+        async def _run() -> None:
+            api = PredictApi("https://api.predict.fun/v1", api_key="k")
+            api.jwt = "valid.jwt.tok"
+            api.jwt_exp = int(time.time()) + 3600
+            try:
+                outcomes_rm: list[Any] = [
+                    TimeoutError("HTTPSConnectionPool: Read timed out. (read timeout=1.5)"),
+                    _FakeResp('{"success":true,"data":{"removed":["oid-9"],"noop":[]}}'),
+                ]
+                sess_rm = _FakeSess(outcomes_rm)
+                resets_rm = 0
+
+                def _get_rm() -> Any:
+                    return sess_rm
+
+                def _rst_rm() -> Any:
+                    nonlocal resets_rm
+                    resets_rm += 1
+                    return sess_rm
+
+                api._get_session = _get_rm  # type: ignore[method-assign]
+                api._reset_session = _rst_rm  # type: ignore[method-assign]
+                ans = await api.remove_orders(["oid-9"])
+                self.assertEqual(ans["removed"], ["oid-9"])
+                self.assertEqual(resets_rm, 1)
+                self.assertEqual(len(sess_rm.calls), 2)
+                self.assertEqual(sess_rm.calls[0][2], (1.0, 1.5))
+                self.assertEqual(sess_rm.calls[1][2], (1.0, 1.5))
+
+                # 2) create_order: (1.5, 4.0) timeout and MUST NOT retry on TimeoutError!
+                outcomes_cr: list[Any] = [
+                    TimeoutError("HTTPSConnectionPool: Read timed out. (read timeout=4.0)"),
+                    _FakeResp('{"success":true,"data":{"orderId":"should-not-run"}}'),
+                ]
+                sess_cr = _FakeSess(outcomes_cr)
+                resets_cr = 0
+                api._get_session = lambda: sess_cr  # type: ignore[method-assign]
+
+                def _rst_cr() -> Any:
+                    nonlocal resets_cr
+                    resets_cr += 1
+                    return sess_cr
+
+                api._reset_session = _rst_cr  # type: ignore[method-assign]
+                with self.assertRaises(ApiError):
+                    await api.create_order({"data": {}})
+                self.assertEqual(len(sess_cr.calls), 1)
+                self.assertEqual(sess_cr.calls[0][2], (1.5, 4.0))
+                self.assertEqual(resets_cr, 1)
+
+                # 3) Worker-thread before_send recheck: passes in _do() (call 1), aborts in _http_sync (call 2) -> 0 bytes sent!
+                sess_bs = _FakeSess([_FakeResp('{"success":true,"data":{"orderId":"bad"}}')])
+                resets_bs = 0
+                api._get_session = lambda: sess_bs  # type: ignore[method-assign]
+
+                def _rst_bs() -> Any:
+                    nonlocal resets_bs
+                    resets_bs += 1
+                    return sess_bs
+
+                api._reset_session = _rst_bs  # type: ignore[method-assign]
+                checks = 0
+
+                def _flaky_before_send() -> str:
+                    nonlocal checks
+                    checks += 1
+                    return "" if checks == 1 else "工作线程发包前已暂停"
+
+                with self.assertRaises(OrderNotSent) as ctx_ns:
+                    await api.create_order({"data": {}}, before_send=_flaky_before_send)
+                self.assertIn("工作线程发包前已暂停", str(ctx_ns.exception))
+                self.assertEqual(checks, 2)
+                self.assertEqual(len(sess_bs.calls), 0)
+                self.assertEqual(resets_bs, 0)
+            finally:
+                api.close()
+
+        asyncio.run(_run())
+
+    def test_quiet_tail_wal_checkpoint_and_autocheckpoint_cap(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "paper"
+                try:
+                    # 1) Safety-net wal_autocheckpoint raised to 10000
+                    row = bot.ledger.conn.execute("PRAGMA wal_autocheckpoint").fetchone()
+                    assert row is not None
+                    self.assertEqual(int(row[0]), 10000)
+
+                    # 2) checkpoint_wal() skips inside active batch and succeeds outside batch
+                    t0 = 1_700_000_500_000
+                    spec = ALL_SPECS["BTC-15M"]
+                    st_ms, en_ms = spec.current_window(t0)
+                    slug = spec.slug_of(st_ms)
+                    bot.ledger.upsert_market(slug, "m-btc", "BTC-15M", "BTC", "15m", st_ms, en_ms, 60_000.0, True, t0)
+                    with bot.ledger.batch():
+                        self.assertIsNone(bot.ledger.checkpoint_wal(min_wal_bytes=0))
+                    cp = bot.ledger.checkpoint_wal(min_wal_bytes=0)
+                    self.assertIsNotNone(cp)
+                    assert cp is not None
+                    self.assertEqual(len(cp), 3)
+
+                    # 3) _maintain_live_infra() checkpoints ONLY in quiet tail (<295s left) with 0 active orders
+                    cp_calls = 0
+                    orig_cp = bot.ledger.checkpoint_wal
+
+                    def _spy_cp(*, min_wal_bytes: int = 262_144) -> tuple[int, int, int] | None:
+                        nonlocal cp_calls
+                        cp_calls += 1
+                        return orig_cp(min_wal_bytes=0)
+
+                    bot.ledger.checkpoint_wal = _spy_cp  # type: ignore[method-assign]
+                    ws = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug)
+                    bot.windows["BTC-15M"] = ws
+
+                    # (a) Active trading period (600s left) -> MUST NOT checkpoint
+                    bot.now_ms = lambda: en_ms - 600_000  # type: ignore[method-assign]
+                    await bot._maintain_live_infra()
+                    self.assertEqual(cp_calls, 0)
+
+                    # (b) Quiet tail (120s left) BUT active order open -> MUST NOT checkpoint
+                    oh = "0x" + "9" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh, salt=909, mode="paper", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m-btc", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=en_ms - 400_000, expiry_ms=en_ms + 60_000, model_p_at_place=0.68,
+                        edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.now_ms = lambda: en_ms - 120_000  # type: ignore[method-assign]
+                    await bot._maintain_live_infra()
+                    self.assertEqual(cp_calls, 0)
+
+                    # (c) Quiet tail (120s left) AND 0 active orders -> MUST checkpoint once!
+                    bot.ledger.update_order(oh, status="cancelled", cancelled_ms=en_ms - 130_000, now_ms=en_ms - 130_000)
+                    await bot._maintain_live_infra()
+                    self.assertEqual(cp_calls, 1)
+
+                    # (d) Immediate repeat within 60s -> throttled (no repeated fsync)
+                    await bot._maintain_live_infra()
+                    self.assertEqual(cp_calls, 1)
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -83,6 +83,7 @@ from strategy_v5e import (
     POST_FILL_COOLDOWN_MS,
     STRATEGY_ID,
     TTL_MS,
+    V5_MIN_LEFT_S_15M,
     CancelSignal,
     EntryIntent,
     L1PullState,
@@ -214,6 +215,8 @@ class V5ELiveBot:
         self._order_404_state: dict[str, tuple[int, int]] = {}
         self._late_check_stage: dict[str, int] = {}
         self._settle_retry_at: dict[str, float] = {}
+        self._last_pool_warm_mono: float = 0.0
+        self._last_wal_checkpoint_mono: float = 0.0
         self._paper_seq: int = 0
 
         self._started_ms = self.now_ms()
@@ -647,8 +650,9 @@ class V5ELiveBot:
                 return "安全排空(Drain)中，发出前已拦截"
             if self.paused:
                 return f"已暂停({self.pause_reason or 'manual'})，发出前已拦截"
-            if oh_low in self._cancel_on_submit:
-                return f"发出前已触发撤单盾({self._cancel_on_submit[oh_low][1]})"
+            armed_cancel = self._cancel_on_submit.get(oh_low)
+            if armed_cancel is not None:
+                return f"发出前已触发撤单盾({armed_cancel[1]})"
             if self.windows.get(ws.spec.key) is not ws:
                 return "窗口已切换，发出前已拦截"
             if (ws.end_ms - self.now_ms()) < 12_000:
@@ -1782,12 +1786,71 @@ class V5ELiveBot:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self.stopping.wait(), timeout=self.LIVE_SYNC_INTERVAL_S)
 
+    async def _maintain_live_infra(self) -> None:
+        """Off-hot-path maintenance: proactive JWT refresh, hot-pool TLS keep-alive, and quiet-tail WAL checkpoint."""
+        now_ms = self.now_ms()
+        now_m = time.monotonic()
+
+        if self.mode == "live" and not self.stopping.is_set() and self.api.cooldown_left(is_cancel=False) <= 0.0:
+            # 1) Proactive JWT refresh (< 600s left) so urgent cancels never block on /auth/message + /auth
+            if self.wallet is not None and (
+                not self.api.jwt
+                or (self.api.jwt_exp and time.time() >= self.api.jwt_exp - self.api.JWT_PROACTIVE_REFRESH_S)
+            ):
+                try:
+                    await self.api.ensure_auth(min_ttl_s=self.api.JWT_PROACTIVE_REFRESH_S)
+                except Exception as exc:
+                    LOG.warning("后台提前续期 JWT 失败: %s", exc)
+
+            # 2) Hot-pool Keep-Alive warm-up (every 20s normal; 5s burst near window open) so hot path avoids cold TLS
+            probe_path = ""
+            pre_open = False
+            for ws in self.windows.values():
+                if not probe_path and ws.meta is not None and ws.meta.market_id:
+                    probe_path = f"/markets/{urllib.parse.quote(str(ws.meta.market_id))}"
+                left_s = (ws.end_ms - now_ms) / 1000.0
+                elapsed_s = (now_ms - ws.start_ms) / 1000.0
+                if (0.0 < left_s <= 10.0) or (0.0 <= elapsed_s <= 10.0):
+                    pre_open = True
+            if probe_path:
+                warm_interval = 5.0 if pre_open else 15.0
+                if (now_m - self._last_pool_warm_mono) >= warm_interval:
+                    self._last_pool_warm_mono = now_m
+                    min_idle = 12.0 if pre_open else self.api.WARM_IDLE_S
+                    with contextlib.suppress(Exception):
+                        await self.api.warm_hot_pools(probe_path, min_idle_s=min_idle)
+
+        # 3) Quiet-tail manual SQLite WAL PASSIVE checkpoint (moves EBS fsync completely off hot trading period)
+        if (
+            self.windows
+            and (now_m - self._last_wal_checkpoint_mono) >= 60.0
+            and not self._inflight_submits
+            and not self._inflight_cancels
+            and not self.ledger.active_orders(self.mode)
+        ):
+            in_quiet_tail = all(
+                15.0 < (ws.end_ms - now_ms) / 1000.0 < (V5_MIN_LEFT_S_15M - 5.0)
+                for ws in self.windows.values()
+            )
+            if in_quiet_tail:
+                self._last_wal_checkpoint_mono = now_m
+                try:
+                    res = self.ledger.checkpoint_wal()
+                    if res is not None:
+                        LOG.debug(
+                            "尾盘静默期 WAL checkpoint(PASSIVE): busy=%d log=%d checkpointed=%d",
+                            res[0], res[1], res[2],
+                        )
+                except Exception as exc:
+                    LOG.debug("尾盘 WAL checkpoint 跳过: %s", exc)
+
     async def housekeeping_loop(self) -> None:
         while not self.stopping.is_set():
             try:
                 await self.roll_and_discover()
                 await self.refresh_volatility(force=False)
                 await self.backfill_markouts_and_settle()
+                await self._maintain_live_infra()
             except Exception as exc:
                 LOG.warning("后台维护任务异常: %s", exc)
             with contextlib.suppress(asyncio.TimeoutError):

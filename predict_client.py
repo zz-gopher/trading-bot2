@@ -171,6 +171,15 @@ def _is_stale_keepalive_error(exc: Exception) -> bool:
     return any(tok in msg for tok in _STALE_CONN_TOKENS)
 
 
+def _is_timeout_error(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if _requests is not None and isinstance(exc, _requests.exceptions.Timeout):
+        return True
+    msg = str(exc).lower()
+    return "timed out" in msg or "readtimeout" in msg or "connecttimeout" in msg
+
+
 def exchange_key(neg_risk: bool, yield_bearing: bool) -> str:
     return ("YIELD_BEARING_" if yield_bearing else "") + ("NEG_RISK_CTF_EXCHANGE" if neg_risk else "CTF_EXCHANGE")
 
@@ -641,6 +650,9 @@ def _http_sync(
     allow_stale_retry: bool = False,
     get_session: Any = None,
     reset_session: Any = None,
+    allow_timeout_retry: bool = False,
+    connect_timeout: float | None = None,
+    before_send: Callable[[], str] | None = None,
 ) -> str:
     req_headers = {"User-Agent": "predict-v5e-live/1.0", "Accept": "application/json", **headers}
     data = None
@@ -653,8 +665,16 @@ def _http_sync(
     reset_fn = reset_session or _reset_keepalive_session
     sess = sess_fn()
     if sess is not None:
-        req_timeout: Any = (min(2.5, timeout), timeout) if timeout > 0 else timeout
+        if timeout > 0:
+            c_to = min(2.5, timeout) if connect_timeout is None else min(connect_timeout, timeout)
+            req_timeout: Any = (c_to, timeout)
+        else:
+            req_timeout = timeout
         for attempt in range(2):
+            if before_send is not None:
+                abort_why = before_send()
+                if abort_why:
+                    raise OrderNotSent(abort_why, status=0)
             try:
                 resp = sess.request(
                     method, url, data=data, headers=req_headers, timeout=req_timeout, allow_redirects=False
@@ -664,7 +684,11 @@ def _http_sync(
                 # Always recycle the thread-local session after ANY transport/timeout error so a half-open
                 # or unread HTTP/1.1 socket never poisons subsequent orders/cancels!
                 sess = reset_fn()
-                if attempt == 0 and allow_stale_retry and _is_stale_keepalive_error(exc):
+                can_retry = (
+                    (allow_stale_retry and _is_stale_keepalive_error(exc))
+                    or (allow_timeout_retry and _is_timeout_error(exc))
+                )
+                if attempt == 0 and can_retry:
                     if sess is not None:
                         continue
                 raise ApiError(f"网络错误: {exc}") from None
@@ -677,6 +701,10 @@ def _http_sync(
             raise ApiError(f"HTTP {resp.status_code}: {resp.text[:300]}", status=resp.status_code, retry_after=retry_after)
         return resp.text
 
+    if before_send is not None:
+        abort_why = before_send()
+        if abort_why:
+            raise OrderNotSent(abort_why, status=0)
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -700,10 +728,14 @@ class PredictApi:
 
     PARALLEL = 12
     READ_PARALLEL = 6
-    WRITE_WORKERS = 6
-    CANCEL_WORKERS = 4
+    WRITE_WORKERS = 3
+    CANCEL_WORKERS = 2
     BACKOFF_SECONDS = 20.0
-    SESSION_MAX_IDLE_S = 45.0  # Proactively recycle idle Keep-Alive sockets before Cloudflare/ALB half-open drop!
+    SESSION_MAX_IDLE_S = 45.0  # Safety-net recycle for idle Keep-Alive sockets before Cloudflare/ALB half-open drop!
+    WARM_IDLE_S = 25.0         # Proactively warm idle hot-pool sockets before SESSION_MAX_IDLE_S!
+    JWT_PROACTIVE_REFRESH_S = 600.0
+    JWT_SOFT_REFRESH_S = 300.0
+    JWT_CANCEL_HARD_MARGIN_S = 30.0
 
     def __init__(self, base: str, api_key: str = "", wallet: Wallet | None = None):
         self.base = base.rstrip("/")
@@ -712,6 +744,8 @@ class PredictApi:
         self.jwt = ""
         self.jwt_exp = 0
         self._auth_lock: tuple[Any, asyncio.Lock] | None = None
+        self._bg_auth_task: asyncio.Task[Any] | None = None
+        self._warming = False
         self._gate = asyncio.Semaphore(self.PARALLEL)
         self._read_gate = asyncio.Semaphore(self.READ_PARALLEL)
         self._cancel_pool = ThreadPoolExecutor(max_workers=self.CANCEL_WORKERS, thread_name_prefix="v5e-cancel")
@@ -759,6 +793,10 @@ class PredictApi:
         return sess
 
     def close(self) -> None:
+        if self._bg_auth_task is not None and not self._bg_auth_task.done():
+            with contextlib.suppress(Exception):
+                self._bg_auth_task.cancel()
+        self._bg_auth_task = None
         self._cancel_pool.shutdown(wait=False)
         self._write_pool.shutdown(wait=False)
         self._read_pool.shutdown(wait=False)
@@ -767,6 +805,81 @@ class PredictApi:
                 with contextlib.suppress(Exception):
                     s.close()
             self._sessions.clear()
+
+    def _warm_worker_sync(self, url: str, headers: dict[str, str], min_idle_s: float, stagger_s: float) -> tuple[int, float]:
+        """Warm this pool thread's Keep-Alive TLS socket ONLY if currently cold/idle >= min_idle_s.
+
+        Returns (status_code_flag, retry_after):
+          - (0, 0.0): already warm (skipped HTTP)
+          - (1, 0.0): warmed successfully
+          - (-1, retry_after): hit HTTP 429 (caller updates blocked_until)
+          - (-2, 0.0): transient network/HTTP error (leaves last_used=0 so next sweep retries)
+        """
+        now_m = time.monotonic()
+        sess = getattr(self._tls, "session", None)
+        last_used = float(getattr(self._tls, "last_used", 0.0) or 0.0)
+        if sess is not None and last_used > 0.0 and (now_m - last_used) < min_idle_s:
+            if stagger_s > 0.0:
+                time.sleep(stagger_s)
+            return (0, 0.0)
+        try:
+            _http_sync(
+                url,
+                None,
+                2.0,
+                headers,
+                True,
+                self._get_session,
+                self._reset_session,
+                False,
+                1.0,
+            )
+            rem = stagger_s - (time.monotonic() - now_m)
+            if rem > 0.0:
+                time.sleep(rem)
+            return (1, 0.0)
+        except ApiError as err:
+            self._tls.last_used = 0.0
+            if err.status == 429 or err.retry_after > 0:
+                return (-1, float(err.retry_after))
+            return (-2, 0.0)
+        except Exception:
+            self._tls.last_used = 0.0
+            return (-2, 0.0)
+
+    async def warm_hot_pools(self, probe_path: str, *, min_idle_s: float | None = None) -> int:
+        """Keep `_cancel_pool` (2) and `_write_pool` (3) TCP+TLS sockets warm off the trading hot path."""
+        if _requests is None or not probe_path or self._warming or self.cooldown_left(is_cancel=False) > 0:
+            return 0
+        self._warming = True
+        try:
+            loop = asyncio.get_running_loop()
+            url = self.base + (probe_path if probe_path.startswith("/") else "/" + probe_path)
+            hdrs = self.headers(include_auth=False)
+            idle_thr = self.WARM_IDLE_S if min_idle_s is None else max(2.0, float(min_idle_s))
+            tasks = [
+                loop.run_in_executor(self._cancel_pool, self._warm_worker_sync, url, hdrs, idle_thr, 0.005)
+                for _ in range(self.CANCEL_WORKERS)
+            ] + [
+                loop.run_in_executor(self._write_pool, self._warm_worker_sync, url, hdrs, idle_thr, 0.005)
+                for _ in range(self.WRITE_WORKERS)
+            ]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            warmed = 0
+            for res in results:
+                if not isinstance(res, tuple) or len(res) != 2:
+                    continue
+                flag, ra = res
+                if flag == 1:
+                    warmed += 1
+                elif flag == -1:
+                    now_m = time.monotonic()
+                    wait = max(float(ra), self.BACKOFF_SECONDS)
+                    self.blocked_until = max(self.blocked_until, now_m + wait)
+                    self.rate_limit_hits.append(now_m)
+            return warmed
+        finally:
+            self._warming = False
 
     def headers(self, include_auth: bool = True) -> dict[str, str]:
         h: dict[str, str] = {}
@@ -789,20 +902,24 @@ class PredictApi:
         priority: bool = False,
         include_auth: bool = True,
         before_send: Callable[[], str] | None = None,
+        connect_timeout: float | None = None,
+        bypass_cooldown: bool = False,
     ) -> Any:
         is_cancel = path == "/orders/remove"
-        left = self.cooldown_left(is_cancel=is_cancel)
+        use_cancel_lane = is_cancel or bypass_cooldown
+        left = self.cooldown_left(is_cancel=use_cancel_lane)
         if left > 0:
             raise ApiError(f"Predict 限流冷却中（剩 {left:.0f}s）", status=429, retry_after=left)
         if method == "POST" and payload is None:
             payload = {}
         self.calls += 1
         loop = asyncio.get_running_loop()
-        pool = self._cancel_pool if is_cancel else (self._write_pool if priority else self._read_pool)
+        pool = self._cancel_pool if use_cancel_lane else (self._write_pool if priority else self._read_pool)
         allow_stale_retry = (method == "GET") or is_cancel
+        allow_timeout_retry = is_cancel
 
         async def _do() -> str:
-            if (rem := self.cooldown_left(is_cancel=is_cancel)) > 0:
+            if (rem := self.cooldown_left(is_cancel=use_cancel_lane)) > 0:
                 raise ApiError(f"Predict 限流冷却中（剩 {rem:.0f}s）", status=429, retry_after=rem)
             if before_send is not None:
                 abort_why = before_send()
@@ -819,20 +936,23 @@ class PredictApi:
                     allow_stale_retry,
                     self._get_session,
                     self._reset_session,
+                    allow_timeout_retry,
+                    connect_timeout,
+                    before_send,
                 )
             except ApiError as err:
                 if err.status == 429 or err.retry_after > 0:
                     now_m = time.monotonic()
                     wait = max(err.retry_after, self.BACKOFF_SECONDS)
                     self.blocked_until = max(self.blocked_until, now_m + wait)
-                    if is_cancel:
+                    if use_cancel_lane:
                         c_wait = min(5.0, err.retry_after) if err.retry_after > 0 else 1.0
                         self.cancel_blocked_until = max(self.cancel_blocked_until, now_m + c_wait)
                     if err.status == 429:
                         self.rate_limit_hits.append(now_m)
                 raise
 
-        if is_cancel:
+        if use_cancel_lane:
             raw = await _do()
         elif priority:
             async with self._gate:
@@ -851,15 +971,41 @@ class PredictApi:
             self._auth_lock = (loop, asyncio.Lock())
         return self._auth_lock[1]
 
-    async def ensure_auth(self) -> None:
-        if self.jwt and (not self.jwt_exp or time.time() < self.jwt_exp - 300):
+    def _schedule_bg_auth_refresh(self) -> None:
+        if self.wallet is None or self.cooldown_left(is_cancel=False) > 0:
+            return
+        if self._bg_auth_task is not None and not self._bg_auth_task.done():
+            return
+
+        async def _bg_refresh() -> None:
+            with contextlib.suppress(Exception):
+                await self.ensure_auth(min_ttl_s=self.JWT_PROACTIVE_REFRESH_S)
+
+        with contextlib.suppress(RuntimeError):
+            self._bg_auth_task = asyncio.create_task(_bg_refresh(), name="v5e-bg-auth")
+
+    async def ensure_auth(self, *, is_cancel: bool = False, min_ttl_s: float | None = None) -> None:
+        now_s = time.time()
+        margin = (
+            float(min_ttl_s)
+            if min_ttl_s is not None
+            else float(self.JWT_CANCEL_HARD_MARGIN_S if is_cancel else self.JWT_SOFT_REFRESH_S)
+        )
+        if self.jwt and (not self.jwt_exp or now_s < self.jwt_exp - margin):
+            if is_cancel and self.jwt_exp and now_s >= self.jwt_exp - self.JWT_SOFT_REFRESH_S:
+                self._schedule_bg_auth_refresh()
             return
         async with self._get_auth_lock():
-            if self.jwt and (not self.jwt_exp or time.time() < self.jwt_exp - 300):
+            now_s = time.time()
+            if self.jwt and (not self.jwt_exp or now_s < self.jwt_exp - margin):
+                if is_cancel and self.jwt_exp and now_s >= self.jwt_exp - self.JWT_SOFT_REFRESH_S:
+                    self._schedule_bg_auth_refresh()
                 return
             if self.wallet is None:
                 raise ApiError("未配置钱包，无法登录 Predict")
-            msg_resp = await self.call("GET", "/auth/message", priority=True, include_auth=False)
+            msg_resp = await self.call(
+                "GET", "/auth/message", priority=True, include_auth=False, bypass_cooldown=is_cancel
+            )
             message = str(((msg_resp or {}).get("data") or {}).get("message") or "")
             if not message:
                 raise ApiError(f"登录消息异常: {msg_resp}")
@@ -870,6 +1016,7 @@ class PredictApi:
                 {"signer": self.wallet.maker, "signature": sig, "message": message},
                 priority=True,
                 include_auth=False,
+                bypass_cooldown=is_cancel,
             )
             token = str(((auth_resp or {}).get("data") or {}).get("token") or "")
             if not token:
@@ -885,21 +1032,43 @@ class PredictApi:
         timeout: float = 12.0,
         priority: bool = False,
         before_send: Callable[[], str] | None = None,
+        connect_timeout: float | None = None,
     ) -> Any:
-        await self.ensure_auth()
+        is_cancel = path == "/orders/remove"
+        if is_cancel:
+            await self.ensure_auth(is_cancel=True)
+        else:
+            await self.ensure_auth()
         used = self.jwt
         try:
             return await self.call(
-                method, path, payload, timeout=timeout, priority=priority, include_auth=True, before_send=before_send
+                method,
+                path,
+                payload,
+                timeout=timeout,
+                priority=priority,
+                include_auth=True,
+                before_send=before_send,
+                connect_timeout=connect_timeout,
             )
         except ApiError as err:
             if err.status != 401 or self.wallet is None or "do not belong to this wallet" in str(err).lower():
                 raise
             if self.jwt == used:
                 self.jwt = ""
-            await self.ensure_auth()
+            if is_cancel:
+                await self.ensure_auth(is_cancel=True)
+            else:
+                await self.ensure_auth()
             return await self.call(
-                method, path, payload, timeout=timeout, priority=priority, include_auth=True, before_send=before_send
+                method,
+                path,
+                payload,
+                timeout=timeout,
+                priority=priority,
+                include_auth=True,
+                before_send=before_send,
+                connect_timeout=connect_timeout,
             )
 
     # --- Public Market Reads ---
@@ -988,7 +1157,15 @@ class PredictApi:
     # --- Authenticated Trading Calls ---
     async def create_order(self, body: dict, *, before_send: Callable[[], str] | None = None) -> dict[str, str]:
         try:
-            ans = await self.authed("POST", "/orders", body, timeout=8.0, priority=True, before_send=before_send)
+            ans = await self.authed(
+                "POST",
+                "/orders",
+                body,
+                timeout=4.0,
+                priority=True,
+                before_send=before_send,
+                connect_timeout=1.5,
+            )
         except OrderNotSent:
             raise
         except ApiError as err:
@@ -1021,8 +1198,9 @@ class PredictApi:
             "POST",
             "/orders/remove",
             {"data": {"ids": [str(i) for i in ids]}},
-            timeout=3.5,
+            timeout=1.5,
             priority=True,
+            connect_timeout=1.0,
         )
         if not isinstance(ans, dict) or ans.get("success") is False:
             raise ApiError(f"撤单被拒: {json.dumps(ans, ensure_ascii=False)[:240]}")

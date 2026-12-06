@@ -83,7 +83,8 @@ class Ledger:
         self.conn.execute("PRAGMA temp_store=MEMORY")
         self.conn.execute("PRAGMA cache_size=-16384")
         self.conn.execute("PRAGMA mmap_size=67108864")
-        self.conn.execute("PRAGMA wal_autocheckpoint=2000")
+        # High safety-net cap (~40MB); normal 15m quiet-tail windows run manual PASSIVE checkpoint off the hot path.
+        self.conn.execute("PRAGMA wal_autocheckpoint=10000")
 
         self._batch_depth = 0
         self._dirty_tx = False
@@ -274,6 +275,22 @@ class Ledger:
                     self.conn.commit()
                     self._dirty_tx = False
                 self._flush_logs()
+
+    def checkpoint_wal(self, *, min_wal_bytes: int = 262_144) -> tuple[int, int, int] | None:
+        """Non-blocking PASSIVE WAL checkpoint intended for quiet-tail housekeeping off the hot path."""
+        if self._batch_depth > 0:
+            return None
+        wal_path = Path(str(self.db_path) + "-wal")
+        if min_wal_bytes > 0:
+            try:
+                if not wal_path.exists() or wal_path.stat().st_size < min_wal_bytes:
+                    return None
+            except OSError:
+                return None
+        row = self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        if row is None:
+            return None
+        return (int(row[0]), int(row[1]), int(row[2]))
 
     def close(self) -> None:
         if self._dirty_tx:
