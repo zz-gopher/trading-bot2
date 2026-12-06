@@ -139,6 +139,7 @@ class V5ELiveBot:
     FAST_ENTRY_COALESCE_MS = 20
     FAST_ENTRY_SPOT_MOVE_BPS = 1.5
     FAST_ENTRY_PERP_LEAD_BPS = 1.5
+    FAST_ENTRY_PERP_STEP_BPS = 0.5
 
     def __init__(self, cfg: Config, *, force_wallet_for_cli: bool = False):
         self.cfg = cfg
@@ -195,6 +196,7 @@ class V5ELiveBot:
         self._last_entry_ms: dict[str, int] = {}
         self._last_fast_entry_ms: dict[str, int] = {}
         self._last_entry_spot_mid: dict[str, float] = {}
+        self._last_fast_perp_lead: dict[str, float] = {}
         self._last_place_mono: float = 0.0
         self._last_urgent_mono: float = 0.0
         self._place_pending: bool = False
@@ -299,9 +301,16 @@ class V5ELiveBot:
         if tk is not None and tk.mid > 0.0:
             p_lead = self.perp.lead_bps(symbol, tk.mid, ts_ms)
             if abs(p_lead) >= self.FAST_ENTRY_PERP_LEAD_BPS:
-                for spec in self.specs:
-                    if spec.symbol == symbol:
-                        self._try_force_entry(spec.key, ts_ms)
+                prev_lead = self._last_fast_perp_lead.get(symbol)
+                if prev_lead is None or abs(p_lead - prev_lead) >= self.FAST_ENTRY_PERP_STEP_BPS:
+                    triggered = False
+                    for spec in self.specs:
+                        if spec.symbol == symbol and self._try_force_entry(spec.key, ts_ms):
+                            triggered = True
+                    if triggered:
+                        self._last_fast_perp_lead[symbol] = p_lead
+            else:
+                self._last_fast_perp_lead.pop(symbol, None)
         self._mark_symbol_dirty(symbol)
 
     def _on_depth_tick(self, symbol: str, _dm: Any, _ts_ms: int) -> None:

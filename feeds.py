@@ -1659,11 +1659,13 @@ class CrossExchangeLeadFeed:
         data = msg.get("data")
         if not isinstance(data, dict):
             return
+        is_snapshot = str(msg.get("type") or "").lower() == "snapshot"
         ev_ms = 0
         with contextlib.suppress(ValueError, TypeError):
-            ev_ms = int(msg.get("cts") or msg.get("ts") or 0)
+            # Prefer server push timestamp `ts` over matching-engine `cts` (quiet coins like BNB may have stale `cts`!).
+            ev_ms = int(msg.get("ts") or msg.get("cts") or 0)
         stale = False
-        if ev_ms > 0:
+        if not is_snapshot and ev_ms > 0:
             stale, need_reconn = self.bybit_lag_mon.observe(ev_ms, now_ms)
             if need_reconn:
                 raise RuntimeError(f"Bybit 永续流积压延迟 {self.bybit_lag_mon.last_lag_ms}ms，强制重连")
@@ -1748,6 +1750,40 @@ class CrossExchangeLeadFeed:
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(stopping.wait(), backoff)
 
+    def _apply_okx_bbo_msg(
+        self, msg: dict[str, Any], inst_map: dict[str, str], seen_syms: set[str], now_ms: int
+    ) -> None:
+        """Apply an OKX `bbo-tbt` message, skipping lag-drop on each symbol's initial cached snapshot frame."""
+        if not isinstance(msg.get("data"), list):
+            return
+        arg = msg.get("arg") or {}
+        sym = inst_map.get(str(arg.get("instId") or ""))
+        if not sym:
+            return
+        is_initial = sym not in seen_syms
+        if is_initial:
+            seen_syms.add(sym)
+        for idx, d in enumerate(msg["data"]):
+            if not isinstance(d, dict):
+                continue
+            ev_ms = 0
+            with contextlib.suppress(ValueError, TypeError):
+                ev_ms = int(d.get("ts") or 0)
+            if not (is_initial and idx == 0) and ev_ms > 0:
+                stale, need_reconn = self.okx_lag_mon.observe(ev_ms, now_ms)
+                if need_reconn:
+                    raise RuntimeError(f"OKX 永续流积压延迟 {self.okx_lag_mon.last_lag_ms}ms，强制重连")
+                if stale:
+                    continue
+            bs = d.get("bids") or []
+            as_ = d.get("asks") or []
+            if bs and as_:
+                b, bq = float(bs[0][0]), float(bs[0][1])
+                a, aq = float(as_[0][0]), float(as_[0][1])
+                if b > 0.0 and a > 0.0 and b <= a:
+                    self.on_ext_bbo("okx", sym, b, a, now_ms, bq, aq)
+                    self.okx_msgs += 1
+
     async def run_okx_ws(self, stopping: asyncio.Event) -> None:
         inst_map = {f"{s[:-4]}-USDT-SWAP": s for s in self.symbols if s.endswith("USDT")}
         if not inst_map:
@@ -1768,6 +1804,7 @@ class CrossExchangeLeadFeed:
                 continue
             self.okx_connected = True
             self.okx_lag_mon.reset()
+            seen_syms: set[str] = set()
             started = time.monotonic()
             n_msgs = 0
             last_ping = time.monotonic()
@@ -1794,31 +1831,9 @@ class CrossExchangeLeadFeed:
                     if (n_msgs & 7) == 0:
                         await asyncio.sleep(0)
                     msg = json.loads(raw)
-                    if not isinstance(msg, dict) or not isinstance(msg.get("data"), list):
+                    if not isinstance(msg, dict):
                         continue
-                    arg = msg.get("arg") or {}
-                    sym = inst_map.get(str(arg.get("instId") or ""))
-                    if not sym:
-                        continue
-                    now_ms = int(time.time() * 1000)
-                    for d in msg["data"]:
-                        ev_ms = 0
-                        with contextlib.suppress(ValueError, TypeError):
-                            ev_ms = int(d.get("ts") or 0)
-                        if ev_ms > 0:
-                            stale, need_reconn = self.okx_lag_mon.observe(ev_ms, now_ms)
-                            if need_reconn:
-                                raise RuntimeError(f"OKX 永续流积压延迟 {self.okx_lag_mon.last_lag_ms}ms，强制重连")
-                            if stale:
-                                continue
-                        bs = d.get("bids") or []
-                        as_ = d.get("asks") or []
-                        if bs and as_:
-                            b, bq = float(bs[0][0]), float(bs[0][1])
-                            a, aq = float(as_[0][0]), float(as_[0][1])
-                            if b > 0.0 and a > 0.0 and b <= a:
-                                self.on_ext_bbo("okx", sym, b, a, now_ms, bq, aq)
-                                self.okx_msgs += 1
+                    self._apply_okx_bbo_msg(msg, inst_map, seen_syms, int(time.time() * 1000))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

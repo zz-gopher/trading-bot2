@@ -1876,68 +1876,118 @@ class TestAuditRegressionGuards(unittest.TestCase):
                     self.assertAlmostEqual(bot._last_entry_spot_mid["BTCUSDT"], 50_009.0)
                     bot._force_entry_keys.clear()
 
-                    # 6) Perp lead >= 1.5bp triggers fast entry; < 1.5bp does NOT!
+                    # 6) Perp lead is EDGE + >=0.5bp STEP triggered (NOT 50Hz level-triggered!):
                     bot.spot.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_000.0, 50_000.0, 50_000.0, t0 + 200)
                     bot.perp._basis_ema["BTCUSDT"] = (0.0, t0 + 200)
-                    bot.perp.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_004.0, 50_004.0, 50_004.0, t0 + 200)  # +0.8bp
+                    bot.perp.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_004.0, 50_004.0, 50_004.0, t0 + 200)  # +0.8bp < 1.5bp
                     bot._on_perp_tick("BTCUSDT", 50_004.0, t0 + 200)
                     self.assertNotIn("BTC-15M", bot._force_entry_keys)
+                    # Crosses >= 1.5bp (+2.0bp) -> triggers once immediately!
                     bot.perp.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_010.0, 50_010.0, 50_010.0, t0 + 225)  # +2.0bp
                     bot._on_perp_tick("BTCUSDT", 50_010.0, t0 + 225)
                     self.assertIn("BTC-15M", bot._force_entry_keys)
                     bot._force_entry_keys.clear()
+                    # Stays elevated (+2.2bp, delta +0.2bp < 0.5bp) even >20ms later -> MUST NOT spin/re-trigger!
+                    bot.perp.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_011.0, 50_011.0, 50_011.0, t0 + 260)  # +2.2bp
+                    bot._on_perp_tick("BTCUSDT", 50_011.0, t0 + 260)
+                    self.assertNotIn("BTC-15M", bot._force_entry_keys)
+                    # Surges further by >= 0.5bp (+2.6bp vs +2.0bp = +0.6bp) -> triggers again!
+                    bot.perp.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_013.0, 50_013.0, 50_013.0, t0 + 290)  # +2.6bp
+                    bot._on_perp_tick("BTCUSDT", 50_013.0, t0 + 290)
+                    self.assertIn("BTC-15M", bot._force_entry_keys)
+                    bot._force_entry_keys.clear()
+                    # Cools back below 1.5bp (+1.0bp) -> clears latch so next crossing >= 1.5bp triggers fresh!
+                    bot.perp.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_005.0, 50_005.0, 50_005.0, t0 + 320)  # +1.0bp
+                    bot._on_perp_tick("BTCUSDT", 50_005.0, t0 + 320)
+                    self.assertNotIn("BTCUSDT", bot._last_fast_perp_lead)
+                    bot.perp.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_010.0, 50_010.0, 50_010.0, t0 + 350)  # +2.0bp again
+                    bot._on_perp_tick("BTCUSDT", 50_010.0, t0 + 350)
+                    self.assertIn("BTC-15M", bot._force_entry_keys)
+                    bot._force_entry_keys.clear()
 
                     # 7) Depth-only tick MUST NOT trigger fast entry (stays damped by 180ms throttle)
-                    bot._on_depth_tick("BTCUSDT", None, t0 + 260)
+                    bot._on_depth_tick("BTCUSDT", None, t0 + 380)
                     self.assertNotIn("BTC-15M", bot._force_entry_keys)
 
                     # 8) Active order / cooldown / paused suppress fast entry
                     bot._active_order_keys.add("BTC-15M")
-                    self.assertFalse(bot._try_force_entry("BTC-15M", t0 + 300))
+                    self.assertFalse(bot._try_force_entry("BTC-15M", t0 + 420))
                     bot._active_order_keys.discard("BTC-15M")
-                    bot._cooldown_until_ms["BTC-15M"] = t0 + 500
-                    self.assertFalse(bot._try_force_entry("BTC-15M", t0 + 400))
+                    bot._cooldown_until_ms["BTC-15M"] = t0 + 600
+                    self.assertFalse(bot._try_force_entry("BTC-15M", t0 + 500))
                     bot._cooldown_until_ms.clear()
                     bot.paused = True
-                    self.assertFalse(bot._try_force_entry("BTC-15M", t0 + 520))
+                    self.assertFalse(bot._try_force_entry("BTC-15M", t0 + 620))
                     bot.paused = False
-                    self.assertTrue(bot._try_force_entry("BTC-15M", t0 + 540))
+                    self.assertTrue(bot._try_force_entry("BTC-15M", t0 + 640))
 
-                    # 9) OKX & Bybit _EventLagMonitor present, clock-skew invariant, and Bybit stale delta NEVER desyncs L1!
+                    # 9) OKX & Bybit _EventLagMonitor: initial snapshots exempt, `ts` preferred over `cts`, stale delta syncs L1!
                     self.assertEqual(bot.xex.bybit_lag_mon.drop_ms, 1_500)
                     self.assertEqual(bot.xex.okx_lag_mon.drop_ms, 1_500)
-                    # Baseline 100ms clock offset -> 0ms lag; +2000ms backlog -> dropped!
-                    self.assertEqual(bot.xex.okx_lag_mon.observe(1_000_000, 1_000_100), (False, False))
-                    self.assertEqual(bot.xex.okx_lag_mon.observe(1_000_100, 1_002_200), (True, False))
 
-                    # Bybit incremental delta test: stale ask-only delta MUST still update local L1
-                    # (so the subsequent fresh bid-only delta does NOT cross 84049 > 84001!) while suppressing on_ext_bbo.
+                    # Bybit test:
                     l1_state: dict[str, list[float]] = {}
                     bot.xex.bybit_lag_mon.reset()
                     bot.xex.bybit_msgs = 0
-                    # (a) Fresh snapshot: 84000 / 84001
+                    # (a) Initial snapshot with old `cts` (-4000ms) -> type="snapshot" MUST bypass lag drop & NOT poison monitor!
                     bot.xex._apply_bybit_l1_msg(
-                        {"topic": "orderbook.1.BTCUSDT", "cts": 2_000_000, "data": {"b": [["84000", "2"]], "a": [["84001", "2"]]}},
+                        {"topic": "orderbook.1.BTCUSDT", "type": "snapshot", "ts": 2_000_000, "cts": 1_996_000,
+                         "data": {"b": [["84000", "2"]], "a": [["84001", "2"]]}},
                         l1_state, 2_000_050,
                     )
                     self.assertEqual(bot.xex.bybit_msgs, 1)
-                    self.assertEqual(l1_state["BTCUSDT"][0], 84000.0)
-                    self.assertEqual(l1_state["BTCUSDT"][2], 84001.0)
-                    # (b) Stale ask-only delta (+2000ms lag): ask moves 84001 -> 84050; on_ext_bbo skipped, local L1 updated!
+                    # (b) Fresh delta uses server push `ts` (even if `cts` lags) to set clean baseline:
                     bot.xex._apply_bybit_l1_msg(
-                        {"topic": "orderbook.1.BTCUSDT", "cts": 2_000_100, "data": {"b": [], "a": [["84050", "5"]]}},
-                        l1_state, 2_002_150,
-                    )
-                    self.assertEqual(bot.xex.bybit_msgs, 1)  # stale frame suppressed
-                    self.assertEqual(l1_state["BTCUSDT"][2], 84050.0)  # local ask MUST be synced!
-                    # (c) Fresh bid-only delta: bid moves 84000 -> 84049 (a omitted); book stays valid 84049 <= 84050!
-                    bot.xex._apply_bybit_l1_msg(
-                        {"topic": "orderbook.1.BTCUSDT", "cts": 2_002_200, "data": {"b": [["84049", "4"]], "a": []}},
-                        l1_state, 2_002_250,
+                        {"topic": "orderbook.1.BTCUSDT", "type": "delta", "ts": 2_000_100, "cts": 1_997_000,
+                         "data": {"b": [["84000", "3"]], "a": []}},
+                        l1_state, 2_000_150,
                     )
                     self.assertEqual(bot.xex.bybit_msgs, 2)
+                    # (c) Stale ask-only delta (+2000ms lag on `ts`): ask moves 84001 -> 84050; callback suppressed, local L1 updated!
+                    bot.xex._apply_bybit_l1_msg(
+                        {"topic": "orderbook.1.BTCUSDT", "type": "delta", "ts": 2_000_200, "cts": 2_000_200,
+                         "data": {"b": [], "a": [["84050", "5"]]}},
+                        l1_state, 2_002_250,
+                    )
+                    self.assertEqual(bot.xex.bybit_msgs, 2)  # stale frame suppressed
+                    self.assertEqual(l1_state["BTCUSDT"][2], 84050.0)  # local ask MUST be synced!
+                    # (d) Fresh bid-only delta: bid moves 84000 -> 84049 (a omitted); book stays valid 84049 <= 84050!
+                    bot.xex._apply_bybit_l1_msg(
+                        {"topic": "orderbook.1.BTCUSDT", "type": "delta", "ts": 2_002_300, "cts": 2_002_300,
+                         "data": {"b": [["84049", "4"]], "a": []}},
+                        l1_state, 2_002_350,
+                    )
+                    self.assertEqual(bot.xex.bybit_msgs, 3)
                     self.assertEqual(l1_state["BTCUSDT"][0], 84049.0)
                     self.assertEqual(l1_state["BTCUSDT"][2], 84050.0)
+
+                    # OKX test: initial cached frame per symbol with old `ts` (-4000ms) MUST be accepted; subsequent stale dropped!
+                    bot.xex.okx_lag_mon.reset()
+                    bot.xex.okx_msgs = 0
+                    seen_okx: set[str] = set()
+                    inst_map = {"BTC-USDT-SWAP": "BTCUSDT", "BNB-USDT-SWAP": "BNBUSDT"}
+                    # Fresh BTC initial + second tick establishes 50ms offset
+                    bot.xex._apply_okx_bbo_msg(
+                        {"arg": {"instId": "BTC-USDT-SWAP"}, "data": [{"ts": "3000000", "bids": [["84000", "2"]], "asks": [["84001", "2"]]}]},
+                        inst_map, seen_okx, 3_000_050,
+                    )
+                    bot.xex._apply_okx_bbo_msg(
+                        {"arg": {"instId": "BTC-USDT-SWAP"}, "data": [{"ts": "3000100", "bids": [["84000", "3"]], "asks": [["84001", "2"]]}]},
+                        inst_map, seen_okx, 3_000_150,
+                    )
+                    self.assertEqual(bot.xex.okx_msgs, 2)
+                    # Quiet BNB initial cached frame with ts 4s old -> MUST NOT be falsely dropped as stale!
+                    bot.xex._apply_okx_bbo_msg(
+                        {"arg": {"instId": "BNB-USDT-SWAP"}, "data": [{"ts": "2996200", "bids": [["600", "5"]], "asks": [["600.1", "5"]]}]},
+                        inst_map, seen_okx, 3_000_200,
+                    )
+                    self.assertEqual(bot.xex.okx_msgs, 3)
+                    # Subsequent truly stale BNB frame (+2000ms lag) -> MUST be dropped!
+                    bot.xex._apply_okx_bbo_msg(
+                        {"arg": {"instId": "BNB-USDT-SWAP"}, "data": [{"ts": "3000200", "bids": [["600", "6"]], "asks": [["600.1", "5"]]}]},
+                        inst_map, seen_okx, 3_002_250,
+                    )
+                    self.assertEqual(bot.xex.okx_msgs, 3)
                 finally:
                     bot.close()
 
