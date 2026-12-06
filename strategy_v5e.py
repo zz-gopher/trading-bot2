@@ -3,7 +3,7 @@
 100% EXACT 1:1 STRATEGY PARITY WITH `model_vs_book_lab/shadow_lab.py` (`v5_e_xex_adapt`):
 - Allowed TFs: strictly `15m` ONLY (`BTC-15M`, `ETH-15M`, `BNB-15M`).
 - Pricing brain: 0-parameter `p_xex_lead` (`quick_xex_lead_prob`).
-- Entry: strictly `+1c` top-of-book improve (`REQUIRE_TOP_IMPROVE=True`, disabling pure-Bid1 back-of-queue fallback): requires `spread >= 2c`, `px = bid1 + 1c <= ask1 - 1c`, `price in [0.50, 0.95]`, `edge >= 3.0c`, `spread in [0.5c, 15c]`,
+- Entry: mild `+1c` top-of-book improve when `spread >= 2c` (`px = bid1 + 1c <= ask1 - 1c` and post-improve `edge >= 3.0c`; `REQUIRE_TOP_IMPROVE=False` allows `1c` spread / fallback to pure Bid1 with `edge >= 4.0c`), `price in [0.50, 0.95]`, `spread in [0.5c, 15c]`,
   `elapsed_s >= 5.0s`, `xex_lead_bps * side_sign >= -1.0bp`.
 - Fail-Closed Pre-Trade Physical Shield (ANY missing/NaN/out-of-range value strictly blocks placement):
   * `left_s >= 300.0s`
@@ -47,7 +47,7 @@ MIN_EDGE_C = 4.0            # 纯买一（仅 REQUIRE_TOP_IMPROVE=False 时回�
 IMPROVE_MIN_SPREAD = 0.02   # 仅盘口价差 >= 2¢ 时允许温和垫 +1¢ 抢买一队首
 IMPROVE_STEP_PX = 0.01      # 最多垫 +1¢，且严格 <= ask1 - 1¢ (100% Post-Only)
 IMPROVE_MIN_EDGE_C = 3.0    # 垫 +1¢ 抢买一后的最低优势底线（原买一>=4¢ → 垫后仍>=3¢）
-REQUIRE_TOP_IMPROVE = True  # True: 严格仅挂 +1¢ 抢队首，禁用纯买一回退（A/B 对照可一键切回）
+REQUIRE_TOP_IMPROVE = False  # False: 允许1¢窄盘口回退纯买一(>=4¢)；True: 严格仅挂 +1¢ 抢队首(>=3¢)
 MIN_SPREAD = 0.005
 MAX_SPREAD = 0.15
 MIN_ELAPSED_S = 5.0

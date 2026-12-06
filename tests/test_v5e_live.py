@@ -391,16 +391,24 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             self.assertGreaterEqual(intent.notional_u, 1.50 - 1e-6)
             self.assertLessEqual(intent.notional_u, 1.52)
 
-            # Verify strict +1c top-of-book improve (REQUIRE_TOP_IMPROVE=True, NO pure-Bid1 fallback!):
-            # 1) 1c spread (60/61c) even with huge edge (>=4c) -> strictly BLOCKED (never falls back to back-of-queue Bid1!)
+            # Verify default REQUIRE_TOP_IMPROVE=False (+1c improve on spread>=2c with edge>=3c, pure Bid1 fallback >=4c):
+            # 1) 1c spread (60/61c) with strong edge (>=4c) -> pure Bid1 (60c), never crosses ask1
             ctx_sp1 = _make_ctx(now_ms=now_ms, spot_mid=50_250.0, up_bid=0.60, up_ask=0.61)
             it_sp1, n_sp1 = evaluate_v5e_entry(
                 cfg, ctx_sp1, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
                 unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.75,
             )
-            self.assertIsNone(it_sp1)
-            self.assertIn("窄盘口不排队尾", n_sp1)
+            self.assertIsNotNone(it_sp1, n_sp1)
+            assert it_sp1 is not None
+            self.assertAlmostEqual(it_sp1.price, 0.60)
+            # 1b) 1c spread (60/61c) with edge 3.5c (< 4c) -> BLOCKED (pure Bid1 requires >=4c)
+            it_sp1_blk, _ = evaluate_v5e_entry(
+                cfg, ctx_sp1, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.635,
+            )
+            self.assertIsNone(it_sp1_blk)
             # 2) 4c spread (60/64c) with p_up=0.70 -> improves strictly +1c to 61c (NOT jumping to 63c)
             ctx_sp4 = _make_ctx(now_ms=now_ms, spot_mid=50_250.0, up_bid=0.60, up_ask=0.64)
             it_sp4, n_sp4 = evaluate_v5e_entry(
@@ -422,21 +430,40 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             assert it_i3 is not None
             self.assertAlmostEqual(it_i3.price, 0.61)
             self.assertAlmostEqual(it_i3.edge_c, 3.5, places=4)
-            # 3b) 2c spread (60/62c) with p_up=0.635 (improved edge 2.5c < 3c) -> BLOCKED!
+            # 3b) 2c spread (60/62c) with p_up=0.635 (bid1 edge 3.5c < 4c, improved edge 2.5c < 3c) -> BLOCKED!
             it_blk, _ = evaluate_v5e_entry(
                 cfg, ctx_btc, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
                 unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.635,
             )
             self.assertIsNone(it_blk)
-            # 4) 2c spread at MAX_PRICE boundary (95/97c) with p_up=0.995 -> px_imp=96c > 95c -> BLOCKED (no pure-Bid1 fallback!)
+            # 4) 2c spread at MAX_PRICE boundary (95/97c) with p_up=0.995 -> px_imp=96c > 95c -> falls back to 95c!
             ctx_cap = _make_ctx(now_ms=now_ms, spot_mid=50_250.0, up_bid=0.95, up_ask=0.97)
-            it_cap, _ = evaluate_v5e_entry(
+            it_cap, n_cap = evaluate_v5e_entry(
                 cfg, ctx_cap, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
                 unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.995,
             )
-            self.assertIsNone(it_cap)
+            self.assertIsNotNone(it_cap, n_cap)
+            assert it_cap is not None
+            self.assertAlmostEqual(it_cap.price, 0.95)
+            # 4b) Patch REQUIRE_TOP_IMPROVE=True branch: 1c spread & 95/97c fallback MUST be strictly blocked!
+            import strategy_v5e
+            from unittest.mock import patch
+            with patch.object(strategy_v5e, "REQUIRE_TOP_IMPROVE", True):
+                it_sp1_strict, n_sp1_strict = evaluate_v5e_entry(
+                    cfg, ctx_sp1, now_ms,
+                    market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                    unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.75,
+                )
+                self.assertIsNone(it_sp1_strict)
+                self.assertIn("窄盘口不排队尾", n_sp1_strict)
+                it_cap_strict, _ = evaluate_v5e_entry(
+                    cfg, ctx_cap, now_ms,
+                    market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                    unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.995,
+                )
+                self.assertIsNone(it_cap_strict)
 
             # 5) Anti-10ms-self-cancel pre-entry guards: mom3 <= -2.0bp, perp_lead <= -1.5bp, perp_obi<=-0.50 & ofi<=-0.35 MUST block entry!
             ctx_m3 = _make_ctx(now_ms=now_ms, spot_mid=50_250.0, up_bid=0.60, up_ask=0.62, mom_3s_bps=-2.5)
