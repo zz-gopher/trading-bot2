@@ -1903,12 +1903,41 @@ class TestAuditRegressionGuards(unittest.TestCase):
                     bot.paused = False
                     self.assertTrue(bot._try_force_entry("BTC-15M", t0 + 540))
 
-                    # 9) OKX & Bybit _EventLagMonitor present and clock-skew invariant
+                    # 9) OKX & Bybit _EventLagMonitor present, clock-skew invariant, and Bybit stale delta NEVER desyncs L1!
                     self.assertEqual(bot.xex.bybit_lag_mon.drop_ms, 1_500)
                     self.assertEqual(bot.xex.okx_lag_mon.drop_ms, 1_500)
                     # Baseline 100ms clock offset -> 0ms lag; +2000ms backlog -> dropped!
                     self.assertEqual(bot.xex.okx_lag_mon.observe(1_000_000, 1_000_100), (False, False))
                     self.assertEqual(bot.xex.okx_lag_mon.observe(1_000_100, 1_002_200), (True, False))
+
+                    # Bybit incremental delta test: stale ask-only delta MUST still update local L1
+                    # (so the subsequent fresh bid-only delta does NOT cross 84049 > 84001!) while suppressing on_ext_bbo.
+                    l1_state: dict[str, list[float]] = {}
+                    bot.xex.bybit_lag_mon.reset()
+                    bot.xex.bybit_msgs = 0
+                    # (a) Fresh snapshot: 84000 / 84001
+                    bot.xex._apply_bybit_l1_msg(
+                        {"topic": "orderbook.1.BTCUSDT", "cts": 2_000_000, "data": {"b": [["84000", "2"]], "a": [["84001", "2"]]}},
+                        l1_state, 2_000_050,
+                    )
+                    self.assertEqual(bot.xex.bybit_msgs, 1)
+                    self.assertEqual(l1_state["BTCUSDT"][0], 84000.0)
+                    self.assertEqual(l1_state["BTCUSDT"][2], 84001.0)
+                    # (b) Stale ask-only delta (+2000ms lag): ask moves 84001 -> 84050; on_ext_bbo skipped, local L1 updated!
+                    bot.xex._apply_bybit_l1_msg(
+                        {"topic": "orderbook.1.BTCUSDT", "cts": 2_000_100, "data": {"b": [], "a": [["84050", "5"]]}},
+                        l1_state, 2_002_150,
+                    )
+                    self.assertEqual(bot.xex.bybit_msgs, 1)  # stale frame suppressed
+                    self.assertEqual(l1_state["BTCUSDT"][2], 84050.0)  # local ask MUST be synced!
+                    # (c) Fresh bid-only delta: bid moves 84000 -> 84049 (a omitted); book stays valid 84049 <= 84050!
+                    bot.xex._apply_bybit_l1_msg(
+                        {"topic": "orderbook.1.BTCUSDT", "cts": 2_002_200, "data": {"b": [["84049", "4"]], "a": []}},
+                        l1_state, 2_002_250,
+                    )
+                    self.assertEqual(bot.xex.bybit_msgs, 2)
+                    self.assertEqual(l1_state["BTCUSDT"][0], 84049.0)
+                    self.assertEqual(l1_state["BTCUSDT"][2], 84050.0)
                 finally:
                     bot.close()
 

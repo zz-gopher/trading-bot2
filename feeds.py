@@ -1648,6 +1648,46 @@ class CrossExchangeLeadFeed:
         cons = (num / den) if den > 1e-9 else None
         return cons, by, ok
 
+    def _apply_bybit_l1_msg(
+        self, msg: dict[str, Any], l1: dict[str, list[float]], now_ms: int
+    ) -> None:
+        """Apply a Bybit v5 `orderbook.1.<sym>` snapshot/delta without ever desyncing local L1 across stale frames."""
+        topic = str(msg.get("topic") or "")
+        if not topic.startswith("orderbook.1."):
+            return
+        sym = topic.split(".")[-1].upper()
+        data = msg.get("data")
+        if not isinstance(data, dict):
+            return
+        ev_ms = 0
+        with contextlib.suppress(ValueError, TypeError):
+            ev_ms = int(msg.get("cts") or msg.get("ts") or 0)
+        stale = False
+        if ev_ms > 0:
+            stale, need_reconn = self.bybit_lag_mon.observe(ev_ms, now_ms)
+            if need_reconn:
+                raise RuntimeError(f"Bybit 永续流积压延迟 {self.bybit_lag_mon.last_lag_ms}ms，强制重连")
+        # CRITICAL: Always apply incremental delta to local `l1[sym]` state even when `stale=True`,
+        # otherwise skipping one side's delta permanently desyncs/crosses the local L1 book!
+        st = l1.setdefault(sym, [0.0, 0.0, 0.0, 0.0])
+        bs = data.get("b")
+        if isinstance(bs, list) and bs:
+            for p_s, q_s in bs:
+                p, q = float(p_s), float(q_s)
+                if q > 0.0:
+                    st[0], st[1] = p, q
+                    break
+        as_ = data.get("a")
+        if isinstance(as_, list) and as_:
+            for p_s, q_s in as_:
+                p, q = float(p_s), float(q_s)
+                if q > 0.0:
+                    st[2], st[3] = p, q
+                    break
+        if not stale and st[0] > 0.0 and st[2] > 0.0 and st[0] <= st[2]:
+            self.on_ext_bbo("bybit", sym, st[0], st[2], now_ms, st[1], st[3])
+            self.bybit_msgs += 1
+
     async def run_bybit_ws(self, stopping: asyncio.Event) -> None:
         args = [f"orderbook.1.{s}" for s in self.symbols]
         if not args:
@@ -1694,41 +1734,7 @@ class CrossExchangeLeadFeed:
                     msg = json.loads(raw)
                     if not isinstance(msg, dict):
                         continue
-                    topic = str(msg.get("topic") or "")
-                    if not topic.startswith("orderbook.1."):
-                        continue
-                    sym = topic.split(".")[-1].upper()
-                    data = msg.get("data")
-                    if not isinstance(data, dict):
-                        continue
-                    now_ms = int(time.time() * 1000)
-                    ev_ms = 0
-                    with contextlib.suppress(ValueError, TypeError):
-                        ev_ms = int(msg.get("cts") or msg.get("ts") or 0)
-                    if ev_ms > 0:
-                        stale, need_reconn = self.bybit_lag_mon.observe(ev_ms, now_ms)
-                        if need_reconn:
-                            raise RuntimeError(f"Bybit 永续流积压延迟 {self.bybit_lag_mon.last_lag_ms}ms，强制重连")
-                        if stale:
-                            continue
-                    st = l1.setdefault(sym, [0.0, 0.0, 0.0, 0.0])
-                    bs = data.get("b")
-                    if isinstance(bs, list) and bs:
-                        for p_s, q_s in bs:
-                            p, q = float(p_s), float(q_s)
-                            if q > 0.0:
-                                st[0], st[1] = p, q
-                                break
-                    as_ = data.get("a")
-                    if isinstance(as_, list) and as_:
-                        for p_s, q_s in as_:
-                            p, q = float(p_s), float(q_s)
-                            if q > 0.0:
-                                st[2], st[3] = p, q
-                                break
-                    if st[0] > 0.0 and st[2] > 0.0 and st[0] <= st[2]:
-                        self.on_ext_bbo("bybit", sym, st[0], st[2], now_ms, st[1], st[3])
-                        self.bybit_msgs += 1
+                    self._apply_bybit_l1_msg(msg, l1, int(time.time() * 1000))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
