@@ -317,8 +317,9 @@ class TestShadowParityAndShields(unittest.TestCase):
         self.assertIsNotNone(sig)
         assert sig is not None
         self.assertEqual(sig.source, "spot_shield")
-        # dp <= -1.8c triggers
-        sig = evaluate_v5e_cancel(base_order, ctx, now_ms, p_up - 0.019, is_book_event=False)
+        # dp_spot <= -1.8c triggers on real spot_mid drop (decoupled from perp_obi_5)
+        ctx_drop = _make_ctx(now_ms=now_ms, spot_mid=50_090.0)
+        sig = evaluate_v5e_cancel(base_order, ctx_drop, now_ms, p_up, is_book_event=False)
         self.assertIsNotNone(sig)
         assert sig is not None
         self.assertEqual(sig.source, "spot_shield")
@@ -1631,6 +1632,139 @@ class TestAuditRegressionGuards(unittest.TestCase):
                     bot.close()
 
         asyncio.run(_run_heal())
+
+    def test_non_shock_drift_ttl_cooldown_250ms_vs_shock_3000ms_and_noop_fail_closed(self) -> None:
+        from strategy_v5e import NON_SHOCK_CANCEL_COOLDOWN_MS, POST_CANCEL_BLIND_LOCK_MS, POST_CANCEL_COOLDOWN_MS
+
+        async def _run_cd() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M,ETH-15M"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                try:
+                    t0 = 1_700_000_500_000
+                    # 1) drift/ttl BEFORE cancel_done_ms (in-flight): MUST NOT apply 2000ms blind lock!
+                    bot._apply_cancel_cooldown("BTC-15M", t0, source="drift")
+                    self.assertEqual(bot._cooldown_until_ms.get("BTC-15M", 0), 0)
+                    bot._apply_cancel_cooldown("BTC-15M", t0, source="ttl")
+                    self.assertEqual(bot._cooldown_until_ms.get("BTC-15M", 0), 0)
+
+                    # 2) drift confirmed (removed, not noop): ONLY cancel_done_ms + 250ms!
+                    bot._apply_cancel_cooldown("BTC-15M", t0, t0 + 40, source="drift", was_noop=False)
+                    self.assertEqual(bot._cooldown_until_ms["BTC-15M"], t0 + 40 + NON_SHOCK_CANCEL_COOLDOWN_MS)
+                    self.assertEqual(NON_SHOCK_CANCEL_COOLDOWN_MS, 250)
+
+                    # 3) drift returning noop -> Fail-Closed MUST keep full 2000ms blind + 3000ms cooldown!
+                    bot._cooldown_until_ms.clear()
+                    bot._apply_cancel_cooldown("BTC-15M", t0, t0 + 40, source="drift", was_noop=True)
+                    self.assertEqual(
+                        bot._cooldown_until_ms["BTC-15M"],
+                        max(t0 + POST_CANCEL_BLIND_LOCK_MS, t0 + 40 + POST_CANCEL_COOLDOWN_MS),
+                    )
+
+                    # 4) spot_shield / xex_shield / edge_decay / post_only_reject / default empty source -> full 2000ms + 3000ms!
+                    for shock_src in ("spot_shield", "xex_shield", "perp_shield", "edge_decay", "post_only_reject", ""):
+                        bot._cooldown_until_ms.clear()
+                        bot._apply_cancel_cooldown("ETH-15M", t0, source=shock_src)
+                        self.assertEqual(bot._cooldown_until_ms["ETH-15M"], t0 + POST_CANCEL_BLIND_LOCK_MS)
+                        bot._apply_cancel_cooldown("ETH-15M", t0, t0 + 50, source=shock_src)
+                        self.assertEqual(bot._cooldown_until_ms["ETH-15M"], t0 + 50 + POST_CANCEL_COOLDOWN_MS)
+
+                    # 5) End-to-end `_cancel_single_live_oid` with source="drift" returning removed -> <= now + 350ms (NOT +3000ms!)
+                    bot._cooldown_until_ms.clear()
+                    spec = ALL_SPECS["BTC-15M"]
+                    now_ms = bot.now_ms()
+                    st_ms, en_ms = spec.current_window(now_ms)
+                    slug = spec.slug_of(st_ms)
+                    bot.ledger.upsert_market(slug, "m-cd", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+                    oh = "0x" + "8" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh, salt=808, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m-cd", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms - 500, expiry_ms=en_ms + 60_000, model_p_at_place=0.68,
+                        edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh, order_id="oid-drift-1", status="open", now_ms=now_ms - 450)
+
+                    async def _mock_rm(ids: list[str]) -> dict[str, list[str]]:
+                        return {"removed": list(ids), "noop": []}
+
+                    bot.api.remove_orders = _mock_rm  # type: ignore[method-assign]
+                    ord_r = bot.ledger.get_order(oh)
+                    assert ord_r is not None
+                    t_before = bot.now_ms()
+                    ok = await bot._cancel_single_live_oid(ord_r, "drift", "买单落后买一", t_before)
+                    t_after = bot.now_ms()
+                    self.assertTrue(ok)
+                    cd_until = bot._cooldown_until_ms["BTC-15M"]
+                    self.assertGreaterEqual(cd_until, t_before + 250)
+                    self.assertLessEqual(cd_until, t_after + 350)
+                finally:
+                    bot.close()
+
+        asyncio.run(_run_cd())
+
+    def test_spot_shield_decoupled_from_perp_obi_flicker_triggers_on_true_spot_drop(self) -> None:
+        from strategy_v5e import compute_v5e_p_spot_up, compute_v5e_p_up
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+            now_ms = 1_700_000_300_000
+            # Place order when perp_obi_5 is strongly positive (+0.95) inflating p_xex above p_spot
+            ctx_place = _make_ctx(
+                now_ms=now_ms, spot_mid=50_150.0, up_bid=0.60, up_ask=0.61,
+                sigma_har=1.10, deribit_iv=1.15, xex_lead_bps=0.2,
+                perp_obi_5=0.95, perp_ofi_5s=0.40, spot_ofi_5s=0.30, mom_3s_bps=0.5,
+            )
+            p_xex_place = compute_v5e_p_up(ctx_place, now_ms)
+            p_spot_place = compute_v5e_p_spot_up(ctx_place, now_ms)
+            assert p_xex_place is not None and p_spot_place is not None
+            self.assertGreater(p_xex_place - p_spot_place, 0.015)
+
+            intent, note = evaluate_v5e_entry(
+                cfg, ctx_place, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=p_xex_place,
+            )
+            self.assertIsNotNone(intent, note)
+            assert intent is not None
+            place_ctx_obj = json.loads(intent.ctx_json)
+            self.assertIn("p_spot", place_ctx_obj)
+            self.assertAlmostEqual(float(place_ctx_obj["p_spot"]), p_spot_place, places=4)
+
+            order_row = {
+                "slug": ctx_place.slug,
+                "side": intent.side,
+                "price": intent.price,
+                "created_ms": now_ms,
+                "model_p_at_place": intent.model_p_side,
+                "ctx_place_json": intent.ctx_json,
+            }
+
+            # 1) perp_obi_5 flickers down from +0.95 -> -0.45 (dropping p_xex by > 1.8c!) while spot_mid is FLAT!
+            #    perp_ofi_5s stays 0.0 (so perp_shield doesn't fire), edge stays >= 1.2c -> spot_shield MUST NOT fire!
+            ctx_flicker = _make_ctx(
+                now_ms=now_ms + 800, spot_mid=50_150.0, up_bid=0.60, up_ask=0.61,
+                sigma_har=1.10, deribit_iv=1.15, xex_lead_bps=0.2,
+                perp_obi_5=-0.45, perp_ofi_5s=0.0, spot_ofi_5s=0.0, mom_3s_bps=0.5,
+            )
+            p_xex_flicker = compute_v5e_p_up(ctx_flicker, now_ms + 800)
+            assert p_xex_flicker is not None
+            self.assertLessEqual((p_xex_flicker - p_xex_place) * 100.0, -1.8)  # old logic WOULD have falsely cancelled!
+            self.assertIsNone(evaluate_v5e_cancel(order_row, ctx_flicker, now_ms + 800, p_xex_flicker, is_book_event=False))
+
+            # 2) True spot_mid drop causing dp_spot_c <= -1.8c (even with mom_3s_bps=0.0) -> spot_shield MUST fire immediately!
+            ctx_spot_drop = _make_ctx(
+                now_ms=now_ms + 1_200, spot_mid=50_020.0, up_bid=0.60, up_ask=0.61,
+                sigma_har=1.10, deribit_iv=1.15, xex_lead_bps=0.2,
+                perp_obi_5=0.95, perp_ofi_5s=0.40, spot_ofi_5s=0.30, mom_3s_bps=0.0,
+            )
+            p_xex_drop = compute_v5e_p_up(ctx_spot_drop, now_ms + 1_200)
+            sig = evaluate_v5e_cancel(order_row, ctx_spot_drop, now_ms + 1_200, p_xex_drop, is_book_event=False)
+            self.assertIsNotNone(sig)
+            assert sig is not None
+            self.assertEqual(sig.source, "spot_shield")
 
 
 if __name__ == "__main__":

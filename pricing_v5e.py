@@ -338,3 +338,37 @@ def quick_xex_lead_prob(
         p = bs_prob_up(spot_mid * math.exp(drift_df), line, sigma_deribit_eff, left_s, df=12.0)
         return p if math.isfinite(p) else None
     return None
+
+
+def quick_spot_base_prob(
+    *,
+    spot_mid: float,
+    line: float,
+    left_s: float,
+    sigma_har: float,
+    deribit_iv: float | None = None,
+    deribit_regime_ratio: float | None = None,
+    vol_shape_ratio: float = 1.0,
+) -> float | None:
+    """Pure spot + Deribit/HAR UP probability (exact same sigma_xex & df=12.0 as quick_xex_lead_prob,
+    strictly decoupled from xex_lead_bps and front_flow / perp_obi_5 millisecond flicker)."""
+    if (
+        not math.isfinite(spot_mid) or spot_mid <= 0.0
+        or not math.isfinite(line) or line <= 0.0
+        or not math.isfinite(left_s) or left_s <= 0.0
+        or not math.isfinite(sigma_har) or sigma_har <= 0.05
+    ):
+        return None
+    sr_raw = float(vol_shape_ratio) if (vol_shape_ratio is not None and math.isfinite(vol_shape_ratio) and vol_shape_ratio > 0.0) else 1.0
+    shape_clamped = min(1.50, max(0.65, sr_raw))
+    deribit_p_vol: float | None = None
+    if deribit_iv is not None and math.isfinite(deribit_iv) and deribit_iv > 0.0:
+        deribit_p_vol = max(0.10, min(3.00, float(deribit_iv) * 0.85 * shape_clamped))
+    elif deribit_regime_ratio is not None and math.isfinite(deribit_regime_ratio) and deribit_regime_ratio > 0.0:
+        deribit_p_vol = max(0.10, min(3.00, float(sigma_har) * min(1.80, max(0.60, float(deribit_regime_ratio)))))
+    sigma_xex = (
+        math.sqrt(0.55 * (deribit_p_vol ** 2) + 0.45 * (float(sigma_har) ** 2))
+        if deribit_p_vol is not None else float(sigma_har)
+    )
+    p = bs_prob_up(spot_mid, line, sigma_xex, left_s, df=12.0)
+    return p if (p is not None and math.isfinite(p)) else None

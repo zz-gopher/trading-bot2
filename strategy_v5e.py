@@ -35,7 +35,7 @@ from typing import Any
 from config import Config
 from feeds import OrderBook
 from predict_client import compute_buy_shares, limit_order_amounts
-from pricing_v5e import compute_iv_ratio, quick_xex_lead_prob
+from pricing_v5e import compute_iv_ratio, quick_spot_base_prob, quick_xex_lead_prob
 
 # --- FROZEN V5-E CONSTANTS (DO NOT CHANGE — LOCKED FOR 1:1 SHADOW PARITY) ---
 STRATEGY_ID = "v5_e_xex_adapt"
@@ -74,6 +74,8 @@ CANCEL_DRIFT_PX = 0.02
 ENTRY_THROTTLE_MS = 180
 POST_CANCEL_BLIND_LOCK_MS = 2_000
 POST_CANCEL_COOLDOWN_MS = 3_000
+NON_SHOCK_CANCEL_COOLDOWN_MS = 250
+NON_SHOCK_CANCEL_SOURCES: frozenset[str] = frozenset({"drift", "ttl"})
 POST_FILL_COOLDOWN_MS = 4_000
 L1_PEAK_WINDOW_MS = 1_200
 
@@ -253,6 +255,28 @@ def compute_v5e_p_up(ctx: MarketContext, now_ms: int) -> float | None:
     )
 
 
+def compute_v5e_p_spot_up(ctx: MarketContext, now_ms: int) -> float | None:
+    """Pure spot baseline UP probability (same sigma_xex & df=12.0, decoupled from perp_obi_5/front_flow)."""
+    if (
+        not math.isfinite(ctx.spot_mid) or ctx.spot_mid <= 0.0
+        or not math.isfinite(ctx.line) or ctx.line <= 0.0
+        or not math.isfinite(ctx.sigma_har) or ctx.sigma_har <= 0.05
+    ):
+        return None
+    left_s = (ctx.end_ms - now_ms) / 1000.0
+    if not math.isfinite(left_s) or left_s <= 1.0:
+        return None
+    return quick_spot_base_prob(
+        spot_mid=ctx.spot_mid,
+        line=ctx.line,
+        left_s=left_s,
+        sigma_har=ctx.sigma_har,
+        deribit_iv=ctx.deribit_iv,
+        deribit_regime_ratio=ctx.deribit_regime_ratio,
+        vol_shape_ratio=ctx.vol_shape_ratio,
+    )
+
+
 def check_v5e_physics_shield(ctx: MarketContext, side_sign: int, left_s: float) -> ShieldStatus:
     """Fail-Closed V5-E adaptive physical shield (100% identical to `shadow_lab.py` lines 552-592)."""
     tf_l = (ctx.tf or "").lower()
@@ -297,6 +321,8 @@ def build_feature_snapshot_json(ctx: MarketContext, now_ms: int, p_up: float | N
     bk = ctx.book
     sb, sa, sm, l1d = side_book(bk, side_sign) if bk is not None else (0.0, 0.0, 0.0, 0.0)
     p_side = (p_up if side_sign > 0 else (1.0 - p_up)) if p_up is not None else None
+    p_spot_up = compute_v5e_p_spot_up(ctx, now_ms)
+    p_spot_side = (p_spot_up if side_sign > 0 else (1.0 - p_spot_up)) if p_spot_up is not None else None
     l1_pull = ctx.l1_state.pull_ratio_strict(bk, side_sign)
     iv_ratio = compute_iv_ratio(
         sigma_har=ctx.sigma_har,
@@ -314,6 +340,7 @@ def build_feature_snapshot_json(ctx: MarketContext, now_ms: int, p_up: float | N
         "s_mid": round(sm, 4),
         "sp_c": round((sa - sb) * 100.0, 2) if (sb > 0 and sa > 0) else None,
         "p_xex": round(p_side, 5) if p_side is not None else None,
+        "p_spot": round(p_spot_side, 5) if p_spot_side is not None else None,
         "edge_c": round((p_side - px) * 100.0, 2) if p_side is not None else None,
         "xex": round(ctx.xex_lead_bps * side_sign, 2) if ctx.xex_lead_bps is not None else None,
         "okx": round(ctx.okx_lead_bps * side_sign, 2) if ctx.okx_lead_bps is not None else None,
@@ -363,7 +390,27 @@ def evaluate_v5e_cancel(
     p_at_place = float(order["model_p_at_place"]) if order.get("model_p_at_place") is not None else None
     p_side = (p_up if s > 0 else (1.0 - p_up)) if p_up is not None else None
     edge_c = ((p_side - px) * 100.0) if p_side is not None else None
-    dp_c = ((p_side - p_at_place) * 100.0) if (p_side is not None and p_at_place is not None) else None
+
+    # Decouple spot_shield Δp from perp_obi_5 / front_flow flicker: compare pure spot baseline prob!
+    p_spot_at_place: float | None = None
+    raw_ctx_place = order.get("ctx_place_json")
+    if raw_ctx_place:
+        try:
+            parsed_ctx = json.loads(str(raw_ctx_place))
+            v_ps = parsed_ctx.get("p_spot") if isinstance(parsed_ctx, dict) else None
+            if v_ps is not None and math.isfinite(float(v_ps)):
+                p_spot_at_place = float(v_ps)
+        except Exception:
+            p_spot_at_place = None
+    if p_spot_at_place is None:
+        p_spot_at_place = p_at_place
+    p_spot_up_now = compute_v5e_p_spot_up(ctx, now_ms)
+    p_spot_side_now = (p_spot_up_now if s > 0 else (1.0 - p_spot_up_now)) if p_spot_up_now is not None else None
+    dp_spot_c = (
+        ((p_spot_side_now - p_spot_at_place) * 100.0)
+        if (p_spot_side_now is not None and p_spot_at_place is not None)
+        else None
+    )
 
     if xex_s is not None and xex_s <= CANCEL_XEX_BPS:
         return CancelSignal("xex_shield", f"OKX/Bybit逆向急跳({xex_s:+.2f}bp)", True)
@@ -371,8 +418,8 @@ def evaluate_v5e_cancel(
         return CancelSignal("perp_shield", f"永续逆向脉冲({perp_s:+.2f}bp)", True)
     if (p_obi_s is not None and p_obi_s <= CANCEL_PERP_OBI) and (p_ofi_s is not None and p_ofi_s <= CANCEL_PERP_OFI):
         return CancelSignal("perp_shield", f"永续深度+OFI逆向翻转({p_obi_s:+.2f}/{p_ofi_s:+.2f})", True)
-    if (mom3_s is not None and mom3_s <= CANCEL_MOM3_BPS) or (dp_c is not None and dp_c <= CANCEL_DP_C):
-        return CancelSignal("spot_shield", f"币安急跳快撤(mom3={mom3_s or 0:+.2f}bp Δp={dp_c or 0:+.1f}¢)", True)
+    if (mom3_s is not None and mom3_s <= CANCEL_MOM3_BPS) or (dp_spot_c is not None and dp_spot_c <= CANCEL_DP_C):
+        return CancelSignal("spot_shield", f"币安急跳快撤(mom3={mom3_s or 0:+.2f}bp Δp_spot={dp_spot_c or 0:+.1f}¢)", True)
     if edge_c is not None and edge_c < CANCEL_EDGE_C:
         return CancelSignal("edge_decay", f"模型优势跌破撤线({edge_c:+.1f}¢<1.2¢)", False)
 

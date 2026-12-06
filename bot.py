@@ -76,6 +76,8 @@ from pricing_v5e import (
 )
 from strategy_v5e import (
     ENTRY_THROTTLE_MS,
+    NON_SHOCK_CANCEL_COOLDOWN_MS,
+    NON_SHOCK_CANCEL_SOURCES,
     POST_CANCEL_BLIND_LOCK_MS,
     POST_CANCEL_COOLDOWN_MS,
     POST_FILL_COOLDOWN_MS,
@@ -652,7 +654,7 @@ class V5ELiveBot:
                 oh_low, status="rejected", place_rtt_ms=max(0, t_rej - t_req),
                 cancel_source=rej_src, error=str(err), event="rejected", now_ms=t_rej,
             )
-            self._apply_cancel_cooldown(ws.spec.key, t_rej, t_rej)
+            self._apply_cancel_cooldown(ws.spec.key, t_rej, t_rej, source=rej_src)
             LOG.info("[LIVE 挂单被拒] %s %s @ %.0f¢: %s", ws.spec.key, intent.side.upper(), meta["price"] * 100, err)
         except Exception as err:
             armed = self._cancel_on_submit.pop(oh_low, None)
@@ -695,7 +697,25 @@ class V5ELiveBot:
                 self._cancel_on_submit.pop(oh, None)
             self._refresh_active_keys()
 
-    def _apply_cancel_cooldown(self, spec_key: str, cancel_sent_ms: int, cancel_done_ms: int | None = None) -> None:
+    def _apply_cancel_cooldown(
+        self,
+        spec_key: str,
+        cancel_sent_ms: int,
+        cancel_done_ms: int | None = None,
+        *,
+        source: str = "",
+        was_noop: bool = False,
+    ) -> None:
+        # Fail-Closed: 仅限明确非毒流来源 (drift / ttl) 且非 noop 撤单才走 250ms 极短防抖冷却；
+        # 在途期 (cancel_done_ms is None) 不施加 2000ms 盲锁（active_orders 中 status='cancelling' 已阻挡同市场并发下单）。
+        # 其余所有来源 (spot/xex/perp_shield, edge_decay, stale_feed, ops, rejected, noop) 严守 2000ms 盲锁 + 3000ms 冷静期。
+        if source in NON_SHOCK_CANCEL_SOURCES and not was_noop:
+            if cancel_done_ms is not None:
+                self._cooldown_until_ms[spec_key] = max(
+                    self._cooldown_until_ms.get(spec_key, 0),
+                    cancel_done_ms + NON_SHOCK_CANCEL_COOLDOWN_MS,
+                )
+            return
         blind = cancel_sent_ms + POST_CANCEL_BLIND_LOCK_MS
         base = (cancel_done_ms + POST_CANCEL_COOLDOWN_MS) if cancel_done_ms is not None else blind
         self._cooldown_until_ms[spec_key] = max(self._cooldown_until_ms.get(spec_key, 0), blind, base)
@@ -756,7 +776,7 @@ class V5ELiveBot:
                 return False
             self._cancelling_oids.add(oid)
         t_req = self.now_ms()
-        self._apply_cancel_cooldown(spec_key, t_req)
+        self._apply_cancel_cooldown(spec_key, t_req, source=source)
         try:
             ans = await self.api.remove_orders([oid])
             removed_s = set(ans["removed"])
@@ -765,7 +785,7 @@ class V5ELiveBot:
                 was_noop = oid in noop_s and oid not in removed_s
                 t_done = self.now_ms()
                 rtt = max(0, t_done - t_req)
-                self._apply_cancel_cooldown(spec_key, t_req, t_done)
+                self._apply_cancel_cooldown(spec_key, t_req, t_done, source=source, was_noop=was_noop)
                 db_row = self.ledger.get_order(ohash)
                 if db_row is not None and str(db_row.get("status") or "") in TERMINAL_ORDER_STATUSES:
                     order["status"] = str(db_row["status"])
@@ -832,7 +852,7 @@ class V5ELiveBot:
                     if db_r is not None and str(db_r.get("status") or "") in TERMINAL_ORDER_STATUSES:
                         o["status"] = str(db_r["status"])
                         continue
-                    self._apply_cancel_cooldown(str(o["spec_key"]), now_ms)
+                    self._apply_cancel_cooldown(str(o["spec_key"]), now_ms, source=src)
                     if oid_c in self._cancelling_oids:
                         continue
                     self._cancelling_oids.add(oid_c)
@@ -850,7 +870,7 @@ class V5ELiveBot:
                     if db_r is not None and str(db_r.get("status") or "") in TERMINAL_ORDER_STATUSES:
                         o["status"] = str(db_r["status"])
                         continue
-                    self._apply_cancel_cooldown(str(o["spec_key"]), now_ms)
+                    self._apply_cancel_cooldown(str(o["spec_key"]), now_ms, source=src)
                     if oh_low in self._inflight_submit_hashes:
                         self._cancel_on_submit[oh_low] = (src, rsn)
                         self.ledger.update_order(
@@ -911,7 +931,7 @@ class V5ELiveBot:
                             with self.ledger.batch():
                                 for o, src, rsn, is_np in confirmed:
                                     oh_c = str(o["order_hash"]).lower()
-                                    self._apply_cancel_cooldown(str(o["spec_key"]), t_req, t_done)
+                                    self._apply_cancel_cooldown(str(o["spec_key"]), t_req, t_done, source=src, was_noop=is_np)
                                     db_r = self.ledger.get_order(oh_c)
                                     if db_r is not None and str(db_r.get("status") or "") in TERMINAL_ORDER_STATUSES:
                                         o["status"] = str(db_r["status"])
@@ -1304,7 +1324,7 @@ class V5ELiveBot:
                     else:
                         with self.ledger.batch():
                             for o, src, rsn, cjson in cancel_batch:
-                                self._apply_cancel_cooldown(str(o["spec_key"]), now_ms, now_ms)
+                                self._apply_cancel_cooldown(str(o["spec_key"]), now_ms, now_ms, source=src)
                                 self.ledger.update_order(
                                     str(o["order_hash"]), status="cancelled", cancel_sent_ms=now_ms,
                                     cancelled_ms=now_ms, cancel_rtt_ms=0, cancel_source=src,
