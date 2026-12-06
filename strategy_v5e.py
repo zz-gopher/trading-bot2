@@ -3,7 +3,7 @@
 100% EXACT 1:1 STRATEGY PARITY WITH `model_vs_book_lab/shadow_lab.py` (`v5_e_xex_adapt`):
 - Allowed TFs: strictly `15m` ONLY (`BTC-15M`, `ETH-15M`, `BNB-15M`).
 - Pricing brain: 0-parameter `p_xex_lead` (`quick_xex_lead_prob`).
-- Entry: mild `+1c` top-of-book improve when `spread >= 2c` (`px = bid1 + 1c <= ask1 - 1c` and post-improve `edge >= 3.0c`; `1c` spread or fallback stays pure Bid1 with `edge >= 4.0c`), `price in [0.50, 0.95]`, `spread in [0.5c, 15c]`,
+- Entry: strictly `+1c` top-of-book improve (`REQUIRE_TOP_IMPROVE=True`, disabling pure-Bid1 back-of-queue fallback): requires `spread >= 2c`, `px = bid1 + 1c <= ask1 - 1c`, `price in [0.50, 0.95]`, `edge >= 3.0c`, `spread in [0.5c, 15c]`,
   `elapsed_s >= 5.0s`, `xex_lead_bps * side_sign >= -1.0bp`.
 - Fail-Closed Pre-Trade Physical Shield (ANY missing/NaN/out-of-range value strictly blocks placement):
   * `left_s >= 300.0s`
@@ -43,10 +43,11 @@ ALLOWED_TFS: frozenset[str] = frozenset({"15m"})
 
 MIN_PRICE = 0.50
 MAX_PRICE = 0.95
-MIN_EDGE_C = 4.0            # 纯买一（1¢点差/回退）开单优势门槛
+MIN_EDGE_C = 4.0            # 纯买一（仅 REQUIRE_TOP_IMPROVE=False 时回退）开单优势门槛
 IMPROVE_MIN_SPREAD = 0.02   # 仅盘口价差 >= 2¢ 时允许温和垫 +1¢ 抢买一队首
 IMPROVE_STEP_PX = 0.01      # 最多垫 +1¢，且严格 <= ask1 - 1¢ (100% Post-Only)
 IMPROVE_MIN_EDGE_C = 3.0    # 垫 +1¢ 抢买一后的最低优势底线（原买一>=4¢ → 垫后仍>=3¢）
+REQUIRE_TOP_IMPROVE = True  # True: 严格仅挂 +1¢ 抢队首，禁用纯买一回退（A/B 对照可一键切回）
 MIN_SPREAD = 0.005
 MAX_SPREAD = 0.15
 MIN_ELAPSED_S = 5.0
@@ -498,23 +499,32 @@ def evaluate_v5e_entry(
 
     for s, (sb, sa, sm, l1d) in side_books.items():
         p_side = p_up if s > 0 else (1.0 - p_up)
-        # 温和垫价：
-        # - 1¢ 窄盘口：挂纯买一，要求 edge >= MIN_EDGE_C (4.0¢)
-        # - >= 2¢ 宽盘口：若垫 +1¢ 后仍满足 edge >= IMPROVE_MIN_EDGE_C (3.0¢) 且严格 <= ask1 - 1¢，
-        #   则挂 bid1 + 1¢ 抢队首（等价于原买一>=4¢全部抢买一、抢完仍保底>=3¢）；否则回退纯买一 (>=4¢)
-        px = sb
-        req_edge = MIN_EDGE_C
-        if (sa - sb) >= IMPROVE_MIN_SPREAD - 1e-6:
-            px_imp = round(sb + IMPROVE_STEP_PX, 4)
-            if (
-                px_imp <= sa - 0.01 + 1e-6
-                and MIN_PRICE <= px_imp <= MAX_PRICE
-                and (p_side - px_imp) * 100.0 >= IMPROVE_MIN_EDGE_C
-            ):
-                px = px_imp
-                req_edge = IMPROVE_MIN_EDGE_C
-        if not (MIN_PRICE <= px <= MAX_PRICE):
-            continue
+        if REQUIRE_TOP_IMPROVE:
+            # 严格仅挂 +1¢ 抢队首：禁用纯买一回退，彻底避开 1¢ 窄盘口巨鲸 FIFO 队尾毒流
+            if (sa - sb) < IMPROVE_MIN_SPREAD - 1e-6:
+                reject_notes.append(f"{'UP' if s>0 else 'DN'} 窄盘口不排队尾({(sa-sb)*100:.0f}¢)")
+                continue
+            px = round(sb + IMPROVE_STEP_PX, 4)
+            if px > sa - 0.01 + 1e-6 or not (MIN_PRICE <= px <= MAX_PRICE):
+                continue
+            req_edge = IMPROVE_MIN_EDGE_C
+        else:
+            # A/B 回退模式（REQUIRE_TOP_IMPROVE=False）：
+            # - 1¢ 窄盘口：挂纯买一，要求 edge >= MIN_EDGE_C (4.0¢)
+            # - >= 2¢ 宽盘口：若垫 +1¢ 后仍满足 edge >= IMPROVE_MIN_EDGE_C (3.0¢) 且严格 <= ask1 - 1¢，则挂 bid1 + 1¢；否则回退纯买一
+            px = sb
+            req_edge = MIN_EDGE_C
+            if (sa - sb) >= IMPROVE_MIN_SPREAD - 1e-6:
+                px_imp = round(sb + IMPROVE_STEP_PX, 4)
+                if (
+                    px_imp <= sa - 0.01 + 1e-6
+                    and MIN_PRICE <= px_imp <= MAX_PRICE
+                    and (p_side - px_imp) * 100.0 >= IMPROVE_MIN_EDGE_C
+                ):
+                    px = px_imp
+                    req_edge = IMPROVE_MIN_EDGE_C
+            if not (MIN_PRICE <= px <= MAX_PRICE):
+                continue
         edge_c = (p_side - px) * 100.0
         if edge_c < req_edge:
             reject_notes.append(f"{'UP' if s>0 else 'DN'} edge={edge_c:+.1f}¢<{req_edge:.0f}¢")
@@ -548,7 +558,8 @@ def evaluate_v5e_entry(
         chosen_tuple = (px, sb, sa, edge_c, p_side, sh.l1_pull, sh.iv_ratio)
 
     if chosen_s == 0 or chosen_tuple is None:
-        return None, ("；".join(reject_notes[:2]) if reject_notes else "无满足[50-95¢]与Edge>=4¢方向")
+        empty_msg = "无满足[50-95¢]与+1¢抢队首方向" if REQUIRE_TOP_IMPROVE else "无满足[50-95¢]与Edge>=4¢方向"
+        return None, ("；".join(reject_notes[:2]) if reject_notes else empty_msg)
 
     px, sb, sa, edge_c, p_side, l1_pull, iv_ratio = chosen_tuple
 

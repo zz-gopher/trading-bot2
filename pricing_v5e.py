@@ -259,20 +259,26 @@ def compute_iv_ratio(
     deribit_regime_ratio: float | None = None,
     vol_shape_ratio: float | None = 1.0,
 ) -> float | None:
-    """Fail-closed dimensionless IV-to-realized-vol ratio (exact match to `models_lab.compute_iv_ratio`)."""
+    """Fail-closed dimensionless IV-to-realized-vol ratio aligned with `quick_xex_lead_prob`
+    (removes 15% Deribit VRP & applies diurnal `vol_shape_ratio` so quiet Asian hours / cool-downs
+    are not falsely frozen while pre-event IV surges > 1.35 still trip strictly)."""
     if sigma_har is None or not math.isfinite(sigma_har) or sigma_har <= 0.05:
         return None
     if deribit_iv is not None:
         if not math.isfinite(deribit_iv) or deribit_iv <= 0.05:
             return None
-        val = float(deribit_iv) / float(sigma_har)
+        sr_raw = (
+            float(vol_shape_ratio)
+            if (vol_shape_ratio is not None and math.isfinite(vol_shape_ratio) and vol_shape_ratio > 0.0)
+            else 1.0
+        )
+        shape_clamped = min(1.50, max(0.65, sr_raw))
+        val = (float(deribit_iv) * 0.85 * shape_clamped) / float(sigma_har)
         return val if (math.isfinite(val) and val > 0.0) else None
     if deribit_regime_ratio is None or not math.isfinite(deribit_regime_ratio) or deribit_regime_ratio <= 0.0:
         return None
-    if vol_shape_ratio is None or not math.isfinite(vol_shape_ratio) or vol_shape_ratio <= 0.0:
-        return None
-    shape_clamped = min(1.50, max(0.65, float(vol_shape_ratio)))
-    val = float(deribit_regime_ratio) / (0.85 * shape_clamped)
+    # `compute_deribit_regime_ratio` ALREADY computes `(deribit_iv * 0.85 * sr_c) / sigma_1m`
+    val = float(deribit_regime_ratio)
     return val if (math.isfinite(val) and val > 0.0) else None
 
 
