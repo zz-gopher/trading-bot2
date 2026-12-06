@@ -732,7 +732,7 @@ class PredictApi:
     CANCEL_WORKERS = 2
     BACKOFF_SECONDS = 20.0
     SESSION_MAX_IDLE_S = 45.0  # Safety-net recycle for idle Keep-Alive sockets before Cloudflare/ALB half-open drop!
-    WARM_IDLE_S = 25.0         # Proactively warm idle hot-pool sockets before SESSION_MAX_IDLE_S!
+    WARM_IDLE_S = 18.0         # Proactively warm idle hot-pool sockets so worst-case 18s + 10s + 15s TTL < 45s!
     JWT_PROACTIVE_REFRESH_S = 600.0
     JWT_SOFT_REFRESH_S = 300.0
     JWT_CANCEL_HARD_MARGIN_S = 30.0
@@ -847,8 +847,18 @@ class PredictApi:
             self._tls.last_used = 0.0
             return (-2, 0.0)
 
-    async def warm_hot_pools(self, probe_path: str, *, min_idle_s: float | None = None) -> int:
-        """Keep `_cancel_pool` (2) and `_write_pool` (3) TCP+TLS sockets warm off the trading hot path."""
+    async def warm_hot_pools(
+        self,
+        probe_path: str,
+        *,
+        min_idle_s: float | None = None,
+        include_cancel: bool = True,
+    ) -> int:
+        """Keep `_cancel_pool` (2) and `_write_pool` (3) TCP+TLS sockets warm off the trading hot path.
+
+        Pass `include_cancel=False` whenever active/inflight orders exist so warm-up probes NEVER
+        compete with urgent POST /orders/remove on `_cancel_pool`.
+        """
         if _requests is None or not probe_path or self._warming or self.cooldown_left(is_cancel=False) > 0:
             return 0
         self._warming = True
@@ -857,13 +867,16 @@ class PredictApi:
             url = self.base + (probe_path if probe_path.startswith("/") else "/" + probe_path)
             hdrs = self.headers(include_auth=False)
             idle_thr = self.WARM_IDLE_S if min_idle_s is None else max(2.0, float(min_idle_s))
-            tasks = [
-                loop.run_in_executor(self._cancel_pool, self._warm_worker_sync, url, hdrs, idle_thr, 0.005)
-                for _ in range(self.CANCEL_WORKERS)
-            ] + [
+            tasks = []
+            if include_cancel:
+                tasks.extend(
+                    loop.run_in_executor(self._cancel_pool, self._warm_worker_sync, url, hdrs, idle_thr, 0.005)
+                    for _ in range(self.CANCEL_WORKERS)
+                )
+            tasks.extend(
                 loop.run_in_executor(self._write_pool, self._warm_worker_sync, url, hdrs, idle_thr, 0.005)
                 for _ in range(self.WRITE_WORKERS)
-            ]
+            )
             results = await asyncio.gather(*tasks, return_exceptions=True)
             warmed = 0
             for res in results:
@@ -1004,7 +1017,13 @@ class PredictApi:
             if self.wallet is None:
                 raise ApiError("未配置钱包，无法登录 Predict")
             msg_resp = await self.call(
-                "GET", "/auth/message", priority=True, include_auth=False, bypass_cooldown=is_cancel
+                "GET",
+                "/auth/message",
+                timeout=4.0,
+                priority=True,
+                include_auth=False,
+                connect_timeout=1.5,
+                bypass_cooldown=is_cancel,
             )
             message = str(((msg_resp or {}).get("data") or {}).get("message") or "")
             if not message:
@@ -1014,8 +1033,10 @@ class PredictApi:
                 "POST",
                 "/auth",
                 {"signer": self.wallet.maker, "signature": sig, "message": message},
+                timeout=4.0,
                 priority=True,
                 include_auth=False,
+                connect_timeout=1.5,
                 bypass_cooldown=is_cancel,
             )
             token = str(((auth_resp or {}).get("data") or {}).get("token") or "")

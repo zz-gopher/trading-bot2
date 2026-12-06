@@ -1802,7 +1802,7 @@ class V5ELiveBot:
                 except Exception as exc:
                     LOG.warning("后台提前续期 JWT 失败: %s", exc)
 
-            # 2) Hot-pool Keep-Alive warm-up (every 20s normal; 5s burst near window open) so hot path avoids cold TLS
+            # 2) Hot-pool Keep-Alive warm-up: strictly warm `_cancel_pool` ONLY when 0 active/inflight orders exist!
             probe_path = ""
             pre_open = False
             for ws in self.windows.values():
@@ -1810,15 +1810,25 @@ class V5ELiveBot:
                     probe_path = f"/markets/{urllib.parse.quote(str(ws.meta.market_id))}"
                 left_s = (ws.end_ms - now_ms) / 1000.0
                 elapsed_s = (now_ms - ws.start_ms) / 1000.0
-                if (0.0 < left_s <= 10.0) or (0.0 <= elapsed_s <= 10.0):
+                if (0.0 < left_s <= 10.0) or (0.0 <= elapsed_s < 4.5):
                     pre_open = True
             if probe_path:
-                warm_interval = 5.0 if pre_open else 15.0
+                warm_interval = 5.0 if pre_open else 10.0
                 if (now_m - self._last_pool_warm_mono) >= warm_interval:
                     self._last_pool_warm_mono = now_m
                     min_idle = 12.0 if pre_open else self.api.WARM_IDLE_S
+                    can_warm_cancel = not (
+                        self._active_order_keys
+                        or self._inflight_submits
+                        or self._inflight_cancels
+                        or self.ledger.active_orders(self.mode)
+                    )
                     with contextlib.suppress(Exception):
-                        await self.api.warm_hot_pools(probe_path, min_idle_s=min_idle)
+                        await self.api.warm_hot_pools(
+                            probe_path,
+                            min_idle_s=min_idle,
+                            include_cancel=can_warm_cancel,
+                        )
 
         # 3) Quiet-tail manual SQLite WAL PASSIVE checkpoint (moves EBS fsync completely off hot trading period)
         if (

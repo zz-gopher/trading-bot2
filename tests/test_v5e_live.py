@@ -2025,14 +2025,19 @@ class TestAuditRegressionGuards(unittest.TestCase):
 
             pc._http_sync = _fake_http
             try:
-                # 1) Cold pools -> warms all 5 hot workers (2 cancel + 3 write)
-                w1 = await api.warm_hot_pools("/markets/123")
-                self.assertEqual(w1, api.CANCEL_WORKERS + api.WRITE_WORKERS)
+                # 0) include_cancel=False warms ONLY _write_pool (3 workers) and leaves _cancel_pool untouched!
+                w0 = await api.warm_hot_pools("/markets/123", include_cancel=False)
+                self.assertEqual(w0, api.WRITE_WORKERS)
+                self.assertEqual(len(calls), 3)
+
+                # 1) include_cancel=True warms remaining 2 cold _cancel_pool workers (3 write workers already warm!)
+                w1 = await api.warm_hot_pools("/markets/123", include_cancel=True)
+                self.assertEqual(w1, api.CANCEL_WORKERS)
                 n_after_first = len(calls)
                 self.assertEqual(n_after_first, 5)
                 self.assertTrue(all(u.endswith("/markets/123") and ct == 1.0 for u, ct in calls))
 
-                # 2) Immediately warm again -> all 5 workers are already <25s warm -> 0 extra HTTP!
+                # 2) Immediately warm again -> all 5 workers are already <18s warm -> 0 extra HTTP!
                 w2 = await api.warm_hot_pools("/markets/123")
                 self.assertEqual(w2, 0)
                 self.assertEqual(len(calls), n_after_first)
@@ -2042,6 +2047,48 @@ class TestAuditRegressionGuards(unittest.TestCase):
                 w3 = await api.warm_hot_pools("/markets/123", min_idle_s=0.0)
                 self.assertEqual(w3, 0)
                 self.assertEqual(len(calls), n_after_first)
+
+                # 4) Bot-level guard: active orders suppress include_cancel; elapsed_s=6.0s is NOT pre_open!
+                with tempfile.TemporaryDirectory() as td:
+                    cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                    bot = V5ELiveBot(cfg)
+                    bot.mode = "live"
+                    try:
+                        t0 = 1_700_000_500_000
+                        spec = ALL_SPECS["BTC-15M"]
+                        st_ms, en_ms = spec.current_window(t0)
+                        slug = spec.slug_of(st_ms)
+                        meta = MarketMeta(
+                            market_id="m-btc", slug=slug, condition_id="0x1", question="q",
+                            status="OPEN", trading_status="OPEN", fee_bps=200, neg_risk=False,
+                            yield_bearing=False, up_token="1", down_token="2",
+                            up_index_set=1, down_index_set=2, up_is_first=True,
+                            start_price=60_000.0, resolved_outcome=None, fetched_ms=t0,
+                        )
+                        bot.windows["BTC-15M"] = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug, meta=meta)
+                        warm_seen: list[tuple[str, float | None, bool]] = []
+
+                        async def _spy_warm(
+                            probe_path: str, *, min_idle_s: float | None = None, include_cancel: bool = True
+                        ) -> int:
+                            warm_seen.append((probe_path, min_idle_s, include_cancel))
+                            return 0
+
+                        bot.api.warm_hot_pools = _spy_warm  # type: ignore[method-assign]
+                        # (a) Pre-open quiet (elapsed=3s < 4.5s), 0 active orders -> min_idle=12.0, include_cancel=True
+                        bot.now_ms = lambda: st_ms + 3_000  # type: ignore[method-assign]
+                        bot._last_pool_warm_mono = 0.0
+                        await bot._maintain_live_infra()
+                        self.assertEqual(warm_seen[-1], ("/markets/m-btc", 12.0, True))
+
+                        # (b) Trading active (elapsed=6s >= 4.5s) + active order -> min_idle=18.0, include_cancel=False!
+                        bot.now_ms = lambda: st_ms + 6_000  # type: ignore[method-assign]
+                        bot._active_order_keys.add("BTC-15M")
+                        bot._last_pool_warm_mono = 0.0
+                        await bot._maintain_live_infra()
+                        self.assertEqual(warm_seen[-1], ("/markets/m-btc", bot.api.WARM_IDLE_S, False))
+                    finally:
+                        bot.close()
             finally:
                 pc._http_sync = orig_http
                 api.close()
@@ -2067,6 +2114,7 @@ class TestAuditRegressionGuards(unittest.TestCase):
         async def _run() -> None:
             api = PredictApi("https://api.predict.fun/v1", api_key="k", wallet=_FakeWallet())  # type: ignore[arg-type]
             seen: list[tuple[str, bool]] = []
+            auth_timeouts: list[tuple[str, float, float | None]] = []
             fresh_jwt = _make_jwt(int(time.time()) + 3600)
 
             async def _fake_call(
@@ -2084,6 +2132,8 @@ class TestAuditRegressionGuards(unittest.TestCase):
                 if api.cooldown_left(is_cancel=use_cancel_lane) > 0:
                     raise ApiError("Predict 限流冷却中", status=429, retry_after=20.0)
                 seen.append((path, bypass_cooldown))
+                if path in ("/auth/message", "/auth"):
+                    auth_timeouts.append((path, timeout, connect_timeout))
                 if path == "/auth/message":
                     return {"data": {"message": "hello"}}
                 if path == "/auth":
@@ -2127,6 +2177,8 @@ class TestAuditRegressionGuards(unittest.TestCase):
                     seen,
                     [("/auth/message", True), ("/auth", True), ("/orders/remove", False)],
                 )
+                self.assertTrue(auth_timeouts)
+                self.assertTrue(all(to == 4.0 and ct == 1.5 for _, to, ct in auth_timeouts))
 
                 # Case D: Normal (non-cancel) authed call with 180s TTL during 20s 429 still respects 429!
                 seen.clear()
