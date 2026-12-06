@@ -474,8 +474,22 @@ def evaluate_v5e_entry(
             continue
         if edge_c <= best_e:
             continue
+        # 前置急撤盾对齐：若下单瞬间已触发任一外部逆向撤单线，直接拦在门外，避免发单10ms原地自撤并白罚3秒冷静期
         if ctx.xex_lead_bps is not None and ctx.xex_lead_bps * s < ENTRY_XEX_MIN_BPS:
             reject_notes.append(f"{'UP' if s>0 else 'DN'} xex逆向({ctx.xex_lead_bps*s:+.2f}bp)")
+            continue
+        perp_s = ctx.perp_lead_bps * s
+        if perp_s <= CANCEL_PERP_BPS:
+            reject_notes.append(f"{'UP' if s>0 else 'DN'} 永续逆向({perp_s:+.2f}bp)")
+            continue
+        p_obi_s = (ctx.perp_obi_5 * s) if ctx.perp_obi_5 is not None else None
+        p_ofi_s = (ctx.perp_ofi_5s * s) if ctx.perp_ofi_5s is not None else None
+        if (p_obi_s is not None and p_obi_s <= CANCEL_PERP_OBI) and (p_ofi_s is not None and p_ofi_s <= CANCEL_PERP_OFI):
+            reject_notes.append(f"{'UP' if s>0 else 'DN'} 永续深度+OFI逆向({p_obi_s:+.2f}/{p_ofi_s:+.2f})")
+            continue
+        mom3_s = (ctx.mom_3s_bps * s) if ctx.mom_3s_bps is not None else None
+        if mom3_s is not None and mom3_s <= CANCEL_MOM3_BPS:
+            reject_notes.append(f"{'UP' if s>0 else 'DN'} 币安3s逆向({mom3_s:+.2f}bp)")
             continue
         sh = check_v5e_physics_shield(ctx, s, left_s)
         if not sh.passed:

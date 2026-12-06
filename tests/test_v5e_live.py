@@ -413,6 +413,34 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             assert it_cap is not None
             self.assertAlmostEqual(it_cap.price, 0.95)
 
+            # 5) Anti-10ms-self-cancel pre-entry guards: mom3 <= -2.0bp, perp_lead <= -1.5bp, perp_obi<=-0.50 & ofi<=-0.35 MUST block entry!
+            ctx_m3 = _make_ctx(now_ms=now_ms, spot_mid=50_250.0, up_bid=0.60, up_ask=0.62, mom_3s_bps=-2.5)
+            it_m3, n_m3 = evaluate_v5e_entry(
+                cfg, ctx_m3, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.70,
+            )
+            self.assertIsNone(it_m3)
+            self.assertIn("币安3s逆向", n_m3)
+
+            ctx_pl = _make_ctx(now_ms=now_ms, spot_mid=50_250.0, up_bid=0.60, up_ask=0.62, perp_lead_bps=-1.6)
+            it_pl, n_pl = evaluate_v5e_entry(
+                cfg, ctx_pl, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.70,
+            )
+            self.assertIsNone(it_pl)
+            self.assertIn("永续逆向", n_pl)
+
+            ctx_oo = _make_ctx(now_ms=now_ms, spot_mid=50_250.0, up_bid=0.60, up_ask=0.62, perp_obi_5=-0.60, perp_ofi_5s=-0.40)
+            it_oo, n_oo = evaluate_v5e_entry(
+                cfg, ctx_oo, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.70,
+            )
+            self.assertIsNone(it_oo)
+            self.assertIn("永续深度+OFI逆向", n_oo)
+
             # 2 fills reached -> blocked!
             it2, n2 = evaluate_v5e_entry(
                 cfg, ctx_btc, now_ms,
