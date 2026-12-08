@@ -537,6 +537,7 @@ class Ledger:
         final_checked_ms: int | None = None,
         event: str = "",
         now_ms: int | None = None,
+        reserve_pending_cancel: bool = True,
     ) -> None:
         oh = order_hash.lower()
         cur = self._active_orders.get(oh)
@@ -589,7 +590,7 @@ class Ledger:
             cur.update(updates)
             if cur["status"] not in ACTIVE_ORDER_STATUSES:
                 self._active_orders.pop(oh, None)
-                if cur["mode"] == "live" and cur["status"] == "cancelled_pending_check":
+                if cur["mode"] == "live" and cur["status"] == "cancelled_pending_check" and reserve_pending_cancel:
                     self._pending_cancel_reserve[oh] = dict(cur)
                 else:
                     self._pending_cancel_reserve.pop(oh, None)
@@ -601,9 +602,12 @@ class Ledger:
                 self._active_orders[oh] = dict(r)
             self._pending_cancel_reserve.pop(oh, None)
         elif eff_status == "cancelled_pending_check":
-            r = self.conn.execute("SELECT * FROM orders WHERE order_hash = ?", (oh,)).fetchone()
-            if r is not None and r["mode"] == "live":
-                self._pending_cancel_reserve[oh] = dict(r)
+            if reserve_pending_cancel:
+                r = self.conn.execute("SELECT * FROM orders WHERE order_hash = ?", (oh,)).fetchone()
+                if r is not None and r["mode"] == "live":
+                    self._pending_cancel_reserve[oh] = dict(r)
+            else:
+                self._pending_cancel_reserve.pop(oh, None)
         elif eff_status in TERMINAL_ORDER_STATUSES:
             self._pending_cancel_reserve.pop(oh, None)
         elif oh in self._pending_cancel_reserve:

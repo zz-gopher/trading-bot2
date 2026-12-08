@@ -20,7 +20,7 @@
   * `mom_3s_bps * s <= -2.0bp` or `spot_since_place <= -1.2bp` or `dp_c <= -1.2c` -> `spot_shield`
   * `edge_c < 0.0c` -> `edge_decay`
   * `is_book_event` and `side_bid >= order.price + 0.02 - 1e-6` -> `drift`
-- Cooldowns: `2.0s` post-cancel blind lock, `3.0s` post-cancel cooldown, `4.0s` post-fill cooldown, `180ms` entry throttle.
+- Cooldowns (HFT zero-delay mode for 320 RPS tier): `0ms` entry throttle, `0ms` post-cancel/post-fill cooldown (real-time shields govern re-entry), `noop`-only `2.0s` reconciliation blind lock (cleared immediately on confirm), and `post_only_reject` unlocks immediately on the next Predict WS book frame (`100ms` max fallback).
 - Live Risk Cage (Scheme C default):
   * Per-asset sizing & fill count (`BTC $1.50x2`, `ETH $1.02x2`, `BNB $1.02x2`), rounded up to 5 sig digits >= $1.00.
   * Per-15m-slot global risk cap (`MAX_SLOT_RISK_USD = $7.20`) & global open cap (`MAX_OPEN_USD = $14.50`).
@@ -80,12 +80,13 @@ CANCEL_DP_C = -1.2
 CANCEL_EDGE_C = 0.0             # 公允价跌破挂单价(买贵了)即撤，匹配贴公允价做市门槛
 CANCEL_DRIFT_PX = 0.02
 
-ENTRY_THROTTLE_MS = 180
-POST_CANCEL_BLIND_LOCK_MS = 2_000
-POST_CANCEL_COOLDOWN_MS = 3_000
-NON_SHOCK_CANCEL_COOLDOWN_MS = 250
+ENTRY_THROTTLE_MS = 0           # 零人为发单延迟（320 RPS 高频配额，事件驱动立即抢队首）
+POST_CANCEL_BLIND_LOCK_MS = 2_000  # 仅用于 noop 未知成交撤单的兜底盲锁（即时对账确认后立刻解锁）
+POST_CANCEL_COOLDOWN_MS = 0     # 正常确认撤单零冷静期，由 6 道实时状态盾挡毒流
+NON_SHOCK_CANCEL_COOLDOWN_MS = 0
 NON_SHOCK_CANCEL_SOURCES: frozenset[str] = frozenset({"drift", "ttl"})
-POST_FILL_COOLDOWN_MS = 4_000
+POST_FILL_COOLDOWN_MS = 0       # 成交后零人为冷静期，由 6 道实时状态盾 + max_fills 风控笼把关
+POST_ONLY_REJECT_FALLBACK_MS = 100  # post_only 撞旧盘口帧被拒：下一条 Predict WS 盘口到达 0ms 解锁，兜底 100ms
 L1_PEAK_WINDOW_MS = 1_200
 
 

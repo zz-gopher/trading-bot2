@@ -83,6 +83,7 @@ from strategy_v5e import (
     POST_CANCEL_BLIND_LOCK_MS,
     POST_CANCEL_COOLDOWN_MS,
     POST_FILL_COOLDOWN_MS,
+    POST_ONLY_REJECT_FALLBACK_MS,
     STRATEGY_ID,
     TTL_MS,
     V5_MIN_LEFT_S_15M,
@@ -131,15 +132,14 @@ class WindowState:
 
 class V5ELiveBot:
     CANCEL_BATCH_SIZE = 50
-    LIVE_SYNC_INTERVAL_S = 0.5
+    LIVE_SYNC_INTERVAL_S = 0.25
     LIVE_NEW_ORDER_GRACE_MS = 600
     UNKNOWN_404_MIN_CHECKS = 6
     UNKNOWN_404_SPAN_MS = 15_000
     UNKNOWN_404_MIN_AGE_MS = 20_000
-    # Pure-engineering fast-entry bypass (zero strategy/parameter change):
-    # avoid sleeping up to 180ms when Predict BBO price changes or Binance spot/perp jumps,
-    # while keeping depth-only ticks damped at 180ms and coalescing bursts at 20ms for t8i.small CPU.
-    FAST_ENTRY_COALESCE_MS = 20
+    # Zero-artificial-delay HFT fast-entry path (320 RPS / 4,000 RPM tier):
+    # wake express_loop immediately (0ms coalesce) on Predict BBO, spot, perp, xex, and cancel-ACK events.
+    FAST_ENTRY_COALESCE_MS = 0
     FAST_ENTRY_SPOT_MOVE_BPS = 1.5
     FAST_ENTRY_PERP_LEAD_BPS = 1.5
     FAST_ENTRY_PERP_STEP_BPS = 0.5
@@ -197,6 +197,7 @@ class V5ELiveBot:
         self._force_entry_keys: set[str] = set()
         self._active_order_keys: set[str] = set()
         self._cooldown_until_ms: dict[str, int] = {}
+        self._reject_wait_book_until_ms: dict[str, int] = {}
         self._last_entry_ms: dict[str, int] = {}
         self._last_fast_entry_ms: dict[str, int] = {}
         self._last_entry_spot_mid: dict[str, float] = {}
@@ -259,17 +260,35 @@ class V5ELiveBot:
         self.ledger.close()
 
     # --- Millisecond Event Callbacks ---
+    def _wake_requote(self, key: str) -> None:
+        """Immediately wake express_loop after a cancel/fill frees the order slot (0ms cancel-replace)."""
+        if self.paused or self.draining or self.stop_loss_tripped:
+            return
+        if key in self._active_order_keys:
+            return
+        now_ms = self.now_ms()
+        if now_ms < self._cooldown_until_ms.get(key, 0):
+            return
+        if now_ms < self._reject_wait_book_until_ms.get(key, 0):
+            return
+        self.dirty_keys.add(key)
+        self._force_entry_keys.add(key)
+        self.express_event.set()
+
     def _try_force_entry(self, key: str, now_ms: int) -> bool:
-        """Bypass 180ms entry sleep on genuine book/spot/perp price moves (20ms burst-coalesced)."""
+        """Immediate event-driven entry wakeup on book/spot/perp price moves."""
         if self.paused or self.draining or self.stop_loss_tripped:
             return False
         if key in self._active_order_keys:
             return False
         if now_ms < self._cooldown_until_ms.get(key, 0):
             return False
-        prev_ms = self._last_fast_entry_ms.get(key, 0)
-        if 0 <= (now_ms - prev_ms) < self.FAST_ENTRY_COALESCE_MS:
+        if now_ms < self._reject_wait_book_until_ms.get(key, 0):
             return False
+        if self.FAST_ENTRY_COALESCE_MS > 0:
+            prev_ms = self._last_fast_entry_ms.get(key, 0)
+            if 0 <= (now_ms - prev_ms) < self.FAST_ENTRY_COALESCE_MS:
+                return False
         self._last_fast_entry_ms[key] = now_ms
         self.dirty_keys.add(key)
         self._force_entry_keys.add(key)
@@ -380,9 +399,10 @@ class V5ELiveBot:
         )
         ws.book = bk
         ws.l1_state.update(bk, now_ms)
+        was_rej_wait = self._reject_wait_book_until_ms.pop(key, None) is not None
         self.dirty_keys.add(key)
         self._book_dirty_keys.add(key)
-        if bbo_changed and self._try_force_entry(key, now_ms):
+        if (bbo_changed or was_rej_wait) and self._try_force_entry(key, now_ms):
             return
         if key in self._active_order_keys or not self._place_pending:
             self.express_event.set()
@@ -718,6 +738,8 @@ class V5ELiveBot:
                 cancel_source="before_send", cancel_reason=str(err), error=str(err),
                 event="cancelled", now_ms=t_abort,
             )
+            self._refresh_active_keys()
+            self._wake_requote(ws.spec.key)
             LOG.info("[LIVE 发单前拦截/未发] %s %s @ %.0f¢: %s", ws.spec.key, intent.side.upper(), meta["price"] * 100, err)
         except OrderRejected as err:
             armed = self._cancel_on_submit.pop(oh_low, None)
@@ -784,22 +806,42 @@ class V5ELiveBot:
         source: str = "",
         was_noop: bool = False,
     ) -> None:
-        # Fail-Closed: 仅限明确非毒流来源 (drift / ttl) 且非 noop 撤单才走 250ms 极短防抖冷却；
-        # 在途期 (cancel_done_ms is None) 不施加 2000ms 盲锁（active_orders 中 status='cancelling' 已阻挡同市场并发下单）。
-        # 其余所有来源 (spot/xex/perp_shield, edge_decay, stale_feed, ops, rejected, noop) 严守 2000ms 盲锁 + 3000ms 冷静期。
-        if source in NON_SHOCK_CANCEL_SOURCES and not was_noop:
-            if cancel_done_ms is not None:
-                self._cooldown_until_ms[spec_key] = max(
-                    self._cooldown_until_ms.get(spec_key, 0),
-                    cancel_done_ms + NON_SHOCK_CANCEL_COOLDOWN_MS,
+        # HFT zero-artificial-delay cooldown policy (320 RPS tier):
+        # 1) `was_noop=True` (order already off book, possibly filled): enforce 2000ms reconciliation blind lock
+        #    until `_reconcile_post_cancel` confirms terminal status so we never double-buy.
+        # 2) `post_only_reject`: wait for the next fresh Predict WS book frame (0ms unlock on WS push, 100ms max fallback)
+        #    so we never spin against an identical stale WS snapshot.
+        # 3) `rate_limit`: PredictApi.cooldown_left() already enforces exchange Retry-After.
+        # 4) All normal confirmed cancels (`removed`, non-noop): 0ms artificial delay; real-time shields govern re-entry.
+        if was_noop:
+            blind = cancel_sent_ms + POST_CANCEL_BLIND_LOCK_MS
+            base = (cancel_done_ms + POST_CANCEL_COOLDOWN_MS) if cancel_done_ms is not None else blind
+            self._cooldown_until_ms[spec_key] = max(self._cooldown_until_ms.get(spec_key, 0), blind, base)
+            return
+        if source == "post_only_reject":
+            t_ref = cancel_done_ms if cancel_done_ms is not None else cancel_sent_ms
+            if POST_ONLY_REJECT_FALLBACK_MS > 0:
+                self._reject_wait_book_until_ms[spec_key] = max(
+                    self._reject_wait_book_until_ms.get(spec_key, 0),
+                    t_ref + POST_ONLY_REJECT_FALLBACK_MS,
                 )
             return
-        blind = cancel_sent_ms + POST_CANCEL_BLIND_LOCK_MS
-        base = (cancel_done_ms + POST_CANCEL_COOLDOWN_MS) if cancel_done_ms is not None else blind
-        self._cooldown_until_ms[spec_key] = max(self._cooldown_until_ms.get(spec_key, 0), blind, base)
+        if source == "rate_limit":
+            return
+        if cancel_done_ms is not None:
+            cd_ms = NON_SHOCK_CANCEL_COOLDOWN_MS if source in NON_SHOCK_CANCEL_SOURCES else POST_CANCEL_COOLDOWN_MS
+            if cd_ms > 0:
+                self._cooldown_until_ms[spec_key] = max(
+                    self._cooldown_until_ms.get(spec_key, 0),
+                    cancel_done_ms + cd_ms,
+                )
 
     def _apply_fill_cooldown(self, spec_key: str, fill_ms: int) -> None:
-        self._cooldown_until_ms[spec_key] = max(self._cooldown_until_ms.get(spec_key, 0), fill_ms + POST_FILL_COOLDOWN_MS)
+        if POST_FILL_COOLDOWN_MS > 0:
+            self._cooldown_until_ms[spec_key] = max(
+                self._cooldown_until_ms.get(spec_key, 0),
+                fill_ms + POST_FILL_COOLDOWN_MS,
+            )
 
     def _refresh_active_keys(self) -> None:
         self._active_order_keys = {str(o["spec_key"]) for o in self.ledger.active_orders(self.mode)}
@@ -832,6 +874,15 @@ class V5ELiveBot:
                 order["status"] = "unknown"
             return
         self._apply_live_order_row(order, row, now_ms)
+        if was_noop and is_order_final(row, float(order["shares"])):
+            spec_key = str(order["spec_key"])
+            if POST_FILL_COOLDOWN_MS <= 0:
+                self._cooldown_until_ms.pop(spec_key, None)
+            filled_after, _, _ = parse_order_fill(row, float(order["shares"]))
+            if filled_after <= 1e-6:
+                self.ledger.update_order(ohash, status="cancelled_pending_check", reserve_pending_cancel=False, now_ms=now_ms)
+            self._refresh_active_keys()
+            self._wake_requote(spec_key)
 
     async def _cancel_single_live_oid(
         self,
@@ -875,7 +926,7 @@ class V5ELiveBot:
                 self.ledger.update_order(
                     ohash, status="cancelled_pending_check", cancelled_ms=t_done, cancel_rtt_ms=rtt,
                     cancel_source=source, cancel_reason=reason, ctx_cancel_json=ctx_cancel_json,
-                    event="cancelled", now_ms=t_done,
+                    event="cancelled", now_ms=t_done, reserve_pending_cancel=was_noop,
                 )
                 order["status"] = "cancelled_pending_check"
                 order["cancelled_ms"] = t_done
@@ -886,6 +937,9 @@ class V5ELiveBot:
                 )
                 if was_noop:
                     await self._reconcile_post_cancel(order, t_done, was_noop=True)
+                else:
+                    self._refresh_active_keys()
+                    self._wake_requote(spec_key)
                 return True
             LOG.warning("[LIVE 撤单未确认，下轮重试] #%s", oid)
             return False
@@ -1019,12 +1073,17 @@ class V5ELiveBot:
                                         cancelled_ms=t_done, cancel_rtt_ms=rtt,
                                         cancel_source=src, cancel_reason=rsn,
                                         event="cancelled", now_ms=t_done,
+                                        reserve_pending_cancel=is_np,
                                     )
                                     o["status"] = "cancelled_pending_check"
                                     o["cancelled_ms"] = t_done
                                     if is_np:
                                         noops_to_check.append(o)
                             LOG.info("[LIVE 批量撤单确认] %d/%d 单 (%dms)", len(confirmed), len(chunk), rtt)
+                            self._refresh_active_keys()
+                            for o, _, _, is_np in confirmed:
+                                if not is_np:
+                                    self._wake_requote(str(o["spec_key"]))
                             if noops_to_check:
                                 await asyncio.gather(
                                     *(self._reconcile_post_cancel(o, t_done, was_noop=True) for o in noops_to_check),
@@ -1439,9 +1498,12 @@ class V5ELiveBot:
                                 ws.last_status_note = f"市场非开盘态({st_u or '?'}/{tr_u or '?'})"
                                 continue
                             if now_p < self._cooldown_until_ms.get(key, 0):
-                                ws.last_status_note = f"冷静期({(self._cooldown_until_ms[key]-now_p)/1000:.1f}s)"
+                                ws.last_status_note = f"noop对账锁({(self._cooldown_until_ms[key]-now_p)/1000:.1f}s)"
                                 continue
-                            if not is_forced and now_p - self._last_entry_ms.get(key, 0) < ENTRY_THROTTLE_MS:
+                            if now_p < self._reject_wait_book_until_ms.get(key, 0):
+                                ws.last_status_note = "等新盘口帧"
+                                continue
+                            if not is_forced and ENTRY_THROTTLE_MS > 0 and now_p - self._last_entry_ms.get(key, 0) < ENTRY_THROTTLE_MS:
                                 continue
                             # Single active order slot per market (identical to shadow_lab.py!)
                             if any(o["slug"] == ws.slug for o in self.ledger.active_orders(self.mode)):
@@ -1551,16 +1613,18 @@ class V5ELiveBot:
 
     # --- Background Loops ---
     async def express_loop(self) -> None:
-        urgent_coalesce_s = 0.002
+        urgent_coalesce_s = 0.0
         place_debounce_s = ENTRY_THROTTLE_MS / 1000.0
         while not self.stopping.is_set():
             now_m = time.monotonic()
             if self._pending_urgent_keys:
-                timeout = max(0.002, urgent_coalesce_s - (now_m - self._last_urgent_mono))
-            elif self._place_pending or self._active_order_keys:
-                timeout = max(0.005, place_debounce_s - (now_m - self._last_place_mono))
+                timeout = max(0.001, urgent_coalesce_s - (now_m - self._last_urgent_mono))
+            elif self._place_pending:
+                timeout = max(0.001, place_debounce_s - (now_m - self._last_place_mono))
+            elif self._active_order_keys:
+                timeout = 0.05 if place_debounce_s <= 0.0 else max(0.005, place_debounce_s - (now_m - self._last_place_mono))
             else:
-                timeout = 0.5
+                timeout = 0.2
             try:
                 await asyncio.wait_for(self.express_event.wait(), timeout=timeout)
             except asyncio.TimeoutError:
@@ -1570,7 +1634,7 @@ class V5ELiveBot:
                 break
 
             now_m = time.monotonic()
-            allow_place = (now_m - self._last_place_mono) >= place_debounce_s
+            allow_place = (place_debounce_s <= 0.0) or ((now_m - self._last_place_mono) >= place_debounce_s)
             if self._book_dirty_keys:
                 self._pending_book_dirty_keys.update(self._book_dirty_keys)
                 self._book_dirty_keys.clear()
@@ -1788,7 +1852,10 @@ class V5ELiveBot:
                 ),
                 return_exceptions=True,
             )
+        prev_active_keys = set(self._active_order_keys)
         self._refresh_active_keys()
+        for freed_key in prev_active_keys - self._active_order_keys:
+            self._wake_requote(freed_key)
 
     async def sync_live_orders_loop(self) -> None:
         while not self.stopping.is_set():

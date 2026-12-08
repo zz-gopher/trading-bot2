@@ -1683,7 +1683,14 @@ class TestAuditRegressionGuards(unittest.TestCase):
         asyncio.run(_run_heal())
 
     def test_non_shock_drift_ttl_cooldown_250ms_vs_shock_3000ms_and_noop_fail_closed(self) -> None:
-        from strategy_v5e import NON_SHOCK_CANCEL_COOLDOWN_MS, POST_CANCEL_BLIND_LOCK_MS, POST_CANCEL_COOLDOWN_MS
+        from strategy_v5e import (
+            ENTRY_THROTTLE_MS,
+            NON_SHOCK_CANCEL_COOLDOWN_MS,
+            POST_CANCEL_BLIND_LOCK_MS,
+            POST_CANCEL_COOLDOWN_MS,
+            POST_FILL_COOLDOWN_MS,
+            POST_ONLY_REJECT_FALLBACK_MS,
+        )
 
         async def _run_cd() -> None:
             with tempfile.TemporaryDirectory() as td:
@@ -1692,35 +1699,62 @@ class TestAuditRegressionGuards(unittest.TestCase):
                 bot.mode = "live"
                 try:
                     t0 = 1_700_000_500_000
-                    # 1) drift/ttl BEFORE cancel_done_ms (in-flight): MUST NOT apply 2000ms blind lock!
-                    bot._apply_cancel_cooldown("BTC-15M", t0, source="drift")
-                    self.assertEqual(bot._cooldown_until_ms.get("BTC-15M", 0), 0)
-                    bot._apply_cancel_cooldown("BTC-15M", t0, source="ttl")
+                    # HFT zero-artificial-delay defaults (320 RPS tier)
+                    self.assertEqual(ENTRY_THROTTLE_MS, 0)
+                    self.assertEqual(NON_SHOCK_CANCEL_COOLDOWN_MS, 0)
+                    self.assertEqual(POST_CANCEL_COOLDOWN_MS, 0)
+                    self.assertEqual(POST_FILL_COOLDOWN_MS, 0)
+
+                    # 1) All confirmed non-noop cancels (drift/ttl/shields/edge_decay) -> 0ms artificial cooldown!
+                    for src in ("drift", "ttl", "spot_shield", "xex_shield", "perp_shield", "book_shield", "edge_decay"):
+                        bot._cooldown_until_ms.clear()
+                        bot._apply_cancel_cooldown("BTC-15M", t0, source=src)
+                        self.assertEqual(bot._cooldown_until_ms.get("BTC-15M", 0), 0)
+                        bot._apply_cancel_cooldown("BTC-15M", t0, t0 + 40, source=src, was_noop=False)
+                        self.assertEqual(bot._cooldown_until_ms.get("BTC-15M", 0), 0)
+
+                    # 2) Fill cooldown -> 0ms (real-time shields + max_fills guard re-entry)
+                    bot._apply_fill_cooldown("BTC-15M", t0)
                     self.assertEqual(bot._cooldown_until_ms.get("BTC-15M", 0), 0)
 
-                    # 2) drift confirmed (removed, not noop): ONLY cancel_done_ms + 250ms!
-                    bot._apply_cancel_cooldown("BTC-15M", t0, t0 + 40, source="drift", was_noop=False)
-                    self.assertEqual(bot._cooldown_until_ms["BTC-15M"], t0 + 40 + NON_SHOCK_CANCEL_COOLDOWN_MS)
-                    self.assertEqual(NON_SHOCK_CANCEL_COOLDOWN_MS, 250)
-
-                    # 3) drift returning noop -> Fail-Closed MUST keep full 2000ms blind + 3000ms cooldown!
+                    # 3) noop cancel -> Fail-Closed MUST keep 2000ms reconciliation blind lock!
                     bot._cooldown_until_ms.clear()
                     bot._apply_cancel_cooldown("BTC-15M", t0, t0 + 40, source="drift", was_noop=True)
-                    self.assertEqual(
-                        bot._cooldown_until_ms["BTC-15M"],
-                        max(t0 + POST_CANCEL_BLIND_LOCK_MS, t0 + 40 + POST_CANCEL_COOLDOWN_MS),
-                    )
+                    self.assertEqual(bot._cooldown_until_ms["BTC-15M"], t0 + POST_CANCEL_BLIND_LOCK_MS)
 
-                    # 4) spot_shield / xex_shield / edge_decay / post_only_reject / default empty source -> full 2000ms + 3000ms!
-                    for shock_src in ("spot_shield", "xex_shield", "perp_shield", "edge_decay", "post_only_reject", ""):
-                        bot._cooldown_until_ms.clear()
-                        bot._apply_cancel_cooldown("ETH-15M", t0, source=shock_src)
-                        self.assertEqual(bot._cooldown_until_ms["ETH-15M"], t0 + POST_CANCEL_BLIND_LOCK_MS)
-                        bot._apply_cancel_cooldown("ETH-15M", t0, t0 + 50, source=shock_src)
-                        self.assertEqual(bot._cooldown_until_ms["ETH-15M"], t0 + 50 + POST_CANCEL_COOLDOWN_MS)
-
-                    # 5) End-to-end `_cancel_single_live_oid` with source="drift" returning removed -> <= now + 350ms (NOT +3000ms!)
+                    # 4) post_only_reject -> waits only for next fresh Predict WS book frame (100ms fallback, 0ms WS unlock!)
                     bot._cooldown_until_ms.clear()
+                    bot._reject_wait_book_until_ms.clear()
+                    bot._apply_cancel_cooldown("ETH-15M", t0, t0 + 20, source="post_only_reject")
+                    self.assertEqual(bot._cooldown_until_ms.get("ETH-15M", 0), 0)
+                    self.assertEqual(bot._reject_wait_book_until_ms["ETH-15M"], t0 + 20 + POST_ONLY_REJECT_FALLBACK_MS)
+                    self.assertFalse(bot._try_force_entry("ETH-15M", t0 + 30))
+
+                    # Fresh WS book frame on ETH-15M immediately clears post_only_reject wait at 0ms & wakes entry!
+                    spec_eth = ALL_SPECS["ETH-15M"]
+                    st_e, en_e = spec_eth.current_window(t0)
+                    slug_e = spec_eth.slug_of(st_e)
+                    bot.windows["ETH-15M"] = WindowState(
+                        spec=spec_eth, start_ms=st_e, end_ms=en_e, slug=slug_e,
+                        meta=MarketMeta(
+                            market_id="m-eth-rej", slug=slug_e, condition_id="0xc", question="ETH 15m",
+                            status="REGISTERED", trading_status="OPEN", fee_bps=200,
+                            neg_risk=False, yield_bearing=True, up_token="u", down_token="d",
+                            up_index_set=1, down_index_set=2, up_is_first=True,
+                            start_price=3_000.0, resolved_outcome=None, fetched_ms=t0,
+                        ),
+                        line=3_000.0, line_is_oracle=True,
+                    )
+                    bot.market_id_to_key["m-eth-rej"] = "ETH-15M"
+                    bot._on_ws_book("m-eth-rej", ((0.60, 100.0),), ((0.62, 100.0),), t0 + 25)
+                    self.assertNotIn("ETH-15M", bot._reject_wait_book_until_ms)
+                    self.assertIn("ETH-15M", bot._force_entry_keys)
+
+                    # 5) End-to-end `_cancel_single_live_oid` returning removed -> 0ms cooldown,
+                    #    immediate risk release (no 3.5s lock!), AND immediate cancel-replace wakeup!
+                    bot._cooldown_until_ms.clear()
+                    bot._force_entry_keys.clear()
+                    bot.express_event.clear()
                     spec = ALL_SPECS["BTC-15M"]
                     now_ms = bot.now_ms()
                     st_ms, en_ms = spec.current_window(now_ms)
@@ -1735,6 +1769,7 @@ class TestAuditRegressionGuards(unittest.TestCase):
                         edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
                     )
                     bot.ledger.update_order(oh, order_id="oid-drift-1", status="open", now_ms=now_ms - 450)
+                    bot._refresh_active_keys()
 
                     async def _mock_rm(ids: list[str]) -> dict[str, list[str]]:
                         return {"removed": list(ids), "noop": []}
@@ -1744,11 +1779,42 @@ class TestAuditRegressionGuards(unittest.TestCase):
                     assert ord_r is not None
                     t_before = bot.now_ms()
                     ok = await bot._cancel_single_live_oid(ord_r, "drift", "买单落后买一", t_before)
-                    t_after = bot.now_ms()
                     self.assertTrue(ok)
-                    cd_until = bot._cooldown_until_ms["BTC-15M"]
-                    self.assertGreaterEqual(cd_until, t_before + 250)
-                    self.assertLessEqual(cd_until, t_after + 350)
+                    self.assertEqual(bot._cooldown_until_ms.get("BTC-15M", 0), 0)
+                    # Clean removed cancel immediately frees risk cap (NOT stuck for 3.5s!) and wakes express_loop!
+                    self.assertAlmostEqual(bot.ledger.market_risk_usd(slug, "live", now_ms=bot.now_ms()), 0.0, places=4)
+                    self.assertNotIn("BTC-15M", bot._active_order_keys)
+                    self.assertIn("BTC-15M", bot._force_entry_keys)
+                    self.assertTrue(bot.express_event.is_set())
+
+                    # 6) End-to-end noop cancel -> reserves risk & locks until reconciled, unlocks immediately on final 0-fill!
+                    oh_np = "0x" + "9" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_np, salt=809, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m-cd", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms - 200, expiry_ms=en_ms + 60_000, model_p_at_place=0.68,
+                        edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh_np, order_id="oid-noop-1", status="open", now_ms=now_ms - 150)
+
+                    async def _mock_rm_noop(ids: list[str]) -> dict[str, list[str]]:
+                        return {"removed": [], "noop": list(ids)}
+
+                    async def _mock_get_cancelled(_oh: str, **_kw: Any) -> dict[str, Any]:
+                        return {"id": "oid-noop-1", "status": "CANCELLED", "amountFilled": "0", "amount": str(int(2.5e18))}
+
+                    bot.api.remove_orders = _mock_rm_noop  # type: ignore[method-assign]
+                    bot.api.get_order_by_hash = _mock_get_cancelled  # type: ignore[method-assign]
+                    bot._force_entry_keys.clear()
+                    ord_np = bot.ledger.get_order(oh_np)
+                    assert ord_np is not None
+                    ok_np = await bot._cancel_single_live_oid(ord_np, "spot_shield", "noop测试", bot.now_ms())
+                    self.assertTrue(ok_np)
+                    # Confirmed final 0-fill -> blind lock & risk reserve cleared immediately & requote woken!
+                    self.assertEqual(bot._cooldown_until_ms.get("BTC-15M", 0), 0)
+                    self.assertAlmostEqual(bot.ledger.market_risk_usd(slug, "live", now_ms=bot.now_ms()), 0.0, places=4)
+                    self.assertIn("BTC-15M", bot._force_entry_keys)
                 finally:
                     bot.close()
 
@@ -1859,10 +1925,12 @@ class TestAuditRegressionGuards(unittest.TestCase):
                     self.assertIn("BTC-15M", bot._force_entry_keys)
                     bot._force_entry_keys.clear()
 
-                    # 4) 20ms burst coalesce: another BBO price change 5ms later MUST be coalesced!
+                    # 4) 0ms zero-coalesce HFT mode: another BBO price change 5ms later triggers IMMEDIATELY!
+                    self.assertEqual(bot.FAST_ENTRY_COALESCE_MS, 0)
                     bot._on_ws_book("m-fast", ((0.60, 250.0),), ((0.63, 80.0),), t0 + 65)
-                    self.assertNotIn("BTC-15M", bot._force_entry_keys)
-                    # After >= 20ms -> triggers again!
+                    self.assertIn("BTC-15M", bot._force_entry_keys)
+                    bot._force_entry_keys.clear()
+                    # And another BBO change 20ms later also triggers immediately!
                     bot._on_ws_book("m-fast", ((0.60, 250.0),), ((0.62, 80.0),), t0 + 85)
                     self.assertIn("BTC-15M", bot._force_entry_keys)
                     bot._force_entry_keys.clear()
