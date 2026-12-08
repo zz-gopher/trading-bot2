@@ -941,10 +941,14 @@ class V5ELiveBot:
                     self._refresh_active_keys()
                     self._wake_requote(spec_key)
                 return True
-            LOG.warning("[LIVE 撤单未确认，下轮重试] #%s", oid)
+            LOG.warning("[LIVE 撤单未确认，快速重试] #%s", oid)
+            self.dirty_keys.add(spec_key)
+            self.express_event.set()
             return False
         except Exception as err:
-            LOG.warning("[LIVE 撤单异常，下轮重试] #%s: %s", oid, err)
+            LOG.warning("[LIVE 撤单异常，快速重试] #%s: %s", oid, err)
+            self.dirty_keys.add(spec_key)
+            self.express_event.set()
             return False
         finally:
             self._cancelling_oids.discard(oid)
@@ -1420,10 +1424,15 @@ class V5ELiveBot:
                         if st == "cancelling":
                             if self.mode == "live":
                                 oh_low = str(o["order_hash"]).lower()
-                                if not o.get("order_id") and oh_low in self._inflight_submit_hashes:
+                                oid_cur = str(o.get("order_id") or "")
+                                if not oid_cur and oh_low in self._inflight_submit_hashes:
                                     continue
-                                if now_ms - int(o.get("cancel_sent_ms") or 0) >= 2_000:
-                                    cancel_batch.append((o, "retry", "撤单超时重试", None))
+                                # In-flight cancel HTTP stays guarded by 2s; if previous cancel attempt already failed
+                                # (no longer in _cancelling_oids / _cancelling_hashes), retry rapidly after 100ms!
+                                inflight_c = (oid_cur in self._cancelling_oids) or (oh_low in self._cancelling_hashes)
+                                retry_ms = 2_000 if inflight_c else 100
+                                if now_ms - int(o.get("cancel_sent_ms") or 0) >= retry_ms:
+                                    cancel_batch.append((o, "retry", "撤单失败快速重试" if not inflight_c else "撤单超时重试", None))
                             continue
                         # Only drain / stop-loss force-cancels resting orders; `pause` only blocks NEW entries!
                         if self.draining or self.stop_loss_tripped:
