@@ -329,8 +329,9 @@ class TestShadowParityAndShields(unittest.TestCase):
         self.assertIsNotNone(sig)
         assert sig is not None
         self.assertEqual(sig.source, "perp_shield")
-        # perp obi + ofi double-flip triggers
-        sig = evaluate_v5e_cancel(base_order, _make_ctx(now_ms=now_ms, perp_obi_5=-0.55, perp_ofi_5s=-0.40), now_ms, p_up, is_book_event=False)
+        # perp obi + ofi double-flip hysteresis: (-0.55/-0.40) stays inside deadband, (-0.70/-0.55) triggers cancel!
+        self.assertIsNone(evaluate_v5e_cancel(base_order, _make_ctx(now_ms=now_ms, spot_mid=50_150.0, perp_obi_5=-0.55, perp_ofi_5s=-0.40), now_ms, p_up, is_book_event=False))
+        sig = evaluate_v5e_cancel(base_order, _make_ctx(now_ms=now_ms, spot_mid=50_150.0, perp_obi_5=-0.70, perp_ofi_5s=-0.55), now_ms, p_up, is_book_event=False)
         self.assertIsNotNone(sig)
         assert sig is not None
         self.assertEqual(sig.source, "perp_shield")
@@ -2524,10 +2525,25 @@ class TestAuditRegressionGuards(unittest.TestCase):
         }
         self.assertIsNone(evaluate_v5e_cancel(order_base, ctx_solo, now_ms, 0.66, is_book_event=True))
 
-        # 2) Companion whale (peak=100 >= 20) pulls 40% at our level (0.61) -> MUST fire book_shield immediately!
+        # 2a) Moderate retail trade (peak=100, pull=40% < 70%) or small book (peak=30 < 50, pull=80%) -> MUST NOT false-cancel!
+        st_mod = L1PullState()
+        st_mod.update(OrderBook("m1", ((0.61, 100.0),), ((0.62, 50.0),), now_ms - 300, "ws"), now_ms - 300)
+        bk_mod = OrderBook("m1", ((0.61, 60.0),), ((0.62, 50.0),), now_ms, "ws")
+        st_mod.update(bk_mod, now_ms)
+        ctx_mod = MarketContext(**{**ctx_solo.__dict__, "book": bk_mod, "l1_state": st_mod})
+        self.assertIsNone(evaluate_v5e_cancel(order_base, ctx_mod, now_ms, 0.66, is_book_event=True))
+
+        st_sm = L1PullState()
+        st_sm.update(OrderBook("m1", ((0.61, 30.0),), ((0.62, 50.0),), now_ms - 300, "ws"), now_ms - 300)
+        bk_sm = OrderBook("m1", ((0.61, 5.0),), ((0.62, 50.0),), now_ms, "ws")
+        st_sm.update(bk_sm, now_ms)
+        ctx_sm = MarketContext(**{**ctx_solo.__dict__, "book": bk_sm, "l1_state": st_sm})
+        self.assertIsNone(evaluate_v5e_cancel(order_base, ctx_sm, now_ms, 0.66, is_book_event=True))
+
+        # 2b) True companion whale collapse (peak=100 >= 50, pull=75% >= 70%) at our level (0.61) -> MUST fire book_shield immediately!
         st_wh = L1PullState()
         st_wh.update(OrderBook("m1", ((0.61, 100.0),), ((0.62, 50.0),), now_ms - 300, "ws"), now_ms - 300)
-        bk_wh = OrderBook("m1", ((0.61, 60.0),), ((0.62, 50.0),), now_ms, "ws")
+        bk_wh = OrderBook("m1", ((0.61, 25.0),), ((0.62, 50.0),), now_ms, "ws")
         st_wh.update(bk_wh, now_ms)
         ctx_wh = MarketContext(**{**ctx_solo.__dict__, "book": bk_wh, "l1_state": st_wh})
         sig_wh = evaluate_v5e_cancel(order_base, ctx_wh, now_ms, 0.66, is_book_event=True)
@@ -2538,17 +2554,22 @@ class TestAuditRegressionGuards(unittest.TestCase):
         # 3) Whale pull happens STRICTLY ABOVE our price (0.62 > 0.61) -> still cushioned, MUST NOT false-fire book_shield
         st_hi = L1PullState()
         st_hi.update(OrderBook("m1", ((0.62, 100.0),), ((0.63, 50.0),), now_ms - 300, "ws"), now_ms - 300)
-        bk_hi = OrderBook("m1", ((0.62, 50.0),), ((0.63, 50.0),), now_ms, "ws")
+        bk_hi = OrderBook("m1", ((0.62, 15.0),), ((0.63, 50.0),), now_ms, "ws")
         st_hi.update(bk_hi, now_ms)
         ctx_hi = MarketContext(**{**ctx_solo.__dict__, "book": bk_hi, "l1_state": st_hi})
         self.assertIsNone(evaluate_v5e_cancel(order_base, ctx_hi, now_ms, 0.66, is_book_event=False))
 
-        # 4) perp_shield fast channel: p_obi5 <= -0.60 & perp_lead <= -0.5bp fires EVEN WHEN slow 5s perp_ofi_5s > 0!
-        ctx_pf = _make_ctx(
+        # 4) perp_shield anti-ping-pong hysteresis: tiny -0.6bp flicker does NOT false-cancel, true -1.6bp shock fires!
+        ctx_pf_noise = _make_ctx(
             now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.62,
             perp_obi_5=-0.65, perp_lead_bps=-0.6, perp_ofi_5s=+0.15,
         )
-        sig_pf = evaluate_v5e_cancel(order_base, ctx_pf, now_ms, 0.66, is_book_event=False)
+        self.assertIsNone(evaluate_v5e_cancel(order_base, ctx_pf_noise, now_ms, 0.66, is_book_event=False))
+        ctx_pf_shock = _make_ctx(
+            now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.62,
+            perp_obi_5=-0.70, perp_lead_bps=-1.6, perp_ofi_5s=+0.15,
+        )
+        sig_pf = evaluate_v5e_cancel(order_base, ctx_pf_shock, now_ms, 0.66, is_book_event=False)
         self.assertIsNotNone(sig_pf)
         assert sig_pf is not None
         self.assertEqual(sig_pf.source, "perp_shield")

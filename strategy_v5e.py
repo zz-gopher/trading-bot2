@@ -13,10 +13,10 @@
 - Defensive Millisecond Cancel Shields (+ fixed 15s TTL):
   * `left_s < 12.0s` or `slug != order.slug` -> `window_end`
   * `now_ms - created_ms >= 15_000` -> `ttl`
-  * `l1_pull >= 0.35` (peak >= max(20, 3*shares), bid1 <= px) -> `book_shield`
+  * `l1_pull >= 0.70` (peak >= max(50, 3*shares), bid1 <= px) -> `book_shield`
   * `xex_s <= -1.2bp` -> `xex_shield`
-  * `perp_s <= -1.5bp` or (`perp_obi_5 * s <= -0.60` and `perp_s <= -0.5bp`) -> `perp_shield`
-  * `perp_obi_5 * s <= -0.50` and `perp_ofi_5s * s <= -0.35` -> `perp_shield`
+  * `perp_s <= -1.5bp` -> `perp_shield` (entry guard `-1.0bp` for hysteresis)
+  * `perp_obi_5 * s <= -0.65` and `perp_ofi_5s * s <= -0.50` -> `perp_shield` (entry guard `-0.50 / -0.35` for hysteresis)
   * `mom_3s_bps * s <= -2.0bp` or `spot_since_place <= -1.2bp` or `dp_c <= -1.2c` -> `spot_shield`
   * `edge_c < 0.0c` -> `edge_decay`
   * `is_book_event` and `side_bid >= order.price + 0.02 - 1e-6` -> `drift`
@@ -66,14 +66,15 @@ V5_MAX_L1_PULL = 0.25
 
 TTL_MS = 15_000
 CANCEL_END_LEFT_S = 12.0
-CANCEL_BOOK_L1_PULL = 0.35      # 同价位大单陪跑抽梯 >=35% 立刻快撤
-CANCEL_BOOK_L1_MIN_PEAK = 20.0  # 陪跑峰深度底线（并 >= 3x 自身份额），防小单自触发
+CANCEL_BOOK_L1_PULL = 0.70      # 同价位真巨鲸大墙抽梯 >=70% 立刻快撤（避免35%误杀正常零售吃单）
+CANCEL_BOOK_L1_MIN_PEAK = 50.0  # 巨鲸陪跑峰深度底线（并 >= 3x 自身份额），防浅盘口小单误触发
 CANCEL_XEX_BPS = -1.2
+ENTRY_PERP_BPS = -1.0           # 入场永续逆向拦截线（与撤单 -1.5bp 拉开 0.5bp 滞回死区）
 CANCEL_PERP_BPS = -1.5
-CANCEL_PERP_OBI = -0.50
-CANCEL_PERP_OFI = -0.35
-CANCEL_PERP_FAST_OBI = -0.60       # 永续快速通道：挂单簿极度逆向 + 价格同步逆向，不等慢5s OFI
-CANCEL_PERP_FAST_LEAD_BPS = -0.5
+ENTRY_PERP_OBI = -0.50          # 入场永续深度+OFI 拦截线（与撤单 -0.65/-0.50 拉开滞回死区，根治 0.2s 边界乒乓）
+ENTRY_PERP_OFI = -0.35
+CANCEL_PERP_OBI = -0.65
+CANCEL_PERP_OFI = -0.50
 CANCEL_MOM3_BPS = -2.0
 CANCEL_SPOT_DROP_BPS = -1.2     # 挂单后现货回撤 >=1.2bp 立刻急撤，根治冲高回落 mom3 致盲
 CANCEL_DP_C = -1.2
@@ -448,7 +449,7 @@ def evaluate_v5e_cancel(
             if l1_pk >= min_peak and l1_pull_now is not None and l1_pull_now >= CANCEL_BOOK_L1_PULL:
                 return CancelSignal(
                     "book_shield",
-                    f"盘口买一抽梯快撤(pull={l1_pull_now*100:.0f}%>=35% peak={l1_pk:.0f})",
+                    f"盘口买一抽梯快撤(pull={l1_pull_now*100:.0f}%>={CANCEL_BOOK_L1_PULL*100:.0f}% peak={l1_pk:.0f})",
                     True,
                 )
 
@@ -458,8 +459,6 @@ def evaluate_v5e_cancel(
         return CancelSignal("perp_shield", f"永续逆向脉冲({perp_s:+.2f}bp)", True)
     if (p_obi_s is not None and p_obi_s <= CANCEL_PERP_OBI) and (p_ofi_s is not None and p_ofi_s <= CANCEL_PERP_OFI):
         return CancelSignal("perp_shield", f"永续深度+OFI逆向翻转({p_obi_s:+.2f}/{p_ofi_s:+.2f})", True)
-    if (p_obi_s is not None and p_obi_s <= CANCEL_PERP_FAST_OBI) and (perp_s <= CANCEL_PERP_FAST_LEAD_BPS):
-        return CancelSignal("perp_shield", f"永续深度+价差快速逆向({p_obi_s:+.2f}/{perp_s:+.2f}bp)", True)
     if (
         (mom3_s is not None and mom3_s <= CANCEL_MOM3_BPS)
         or (spot_drop_bps is not None and spot_drop_bps <= CANCEL_SPOT_DROP_BPS)
@@ -596,16 +595,13 @@ def evaluate_v5e_entry(
             reject_notes.append(f"{'UP' if s>0 else 'DN'} xex逆向({ctx.xex_lead_bps*s:+.2f}bp)")
             continue
         perp_s = ctx.perp_lead_bps * s
-        if perp_s <= CANCEL_PERP_BPS:
+        if perp_s <= ENTRY_PERP_BPS:
             reject_notes.append(f"{'UP' if s>0 else 'DN'} 永续逆向({perp_s:+.2f}bp)")
             continue
         p_obi_s = (ctx.perp_obi_5 * s) if ctx.perp_obi_5 is not None else None
         p_ofi_s = (ctx.perp_ofi_5s * s) if ctx.perp_ofi_5s is not None else None
-        if (p_obi_s is not None and p_obi_s <= CANCEL_PERP_OBI) and (p_ofi_s is not None and p_ofi_s <= CANCEL_PERP_OFI):
+        if (p_obi_s is not None and p_obi_s <= ENTRY_PERP_OBI) and (p_ofi_s is not None and p_ofi_s <= ENTRY_PERP_OFI):
             reject_notes.append(f"{'UP' if s>0 else 'DN'} 永续深度+OFI逆向({p_obi_s:+.2f}/{p_ofi_s:+.2f})")
-            continue
-        if (p_obi_s is not None and p_obi_s <= CANCEL_PERP_FAST_OBI) and (perp_s <= CANCEL_PERP_FAST_LEAD_BPS):
-            reject_notes.append(f"{'UP' if s>0 else 'DN'} 永续深度+价差逆向({p_obi_s:+.2f}/{perp_s:+.2f}bp)")
             continue
         mom3_s = (ctx.mom_3s_bps * s) if ctx.mom_3s_bps is not None else None
         if mom3_s is not None and mom3_s <= CANCEL_MOM3_BPS:
