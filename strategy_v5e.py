@@ -43,11 +43,13 @@ ALLOWED_TFS: frozenset[str] = frozenset({"15m"})
 
 MIN_PRICE = 0.50
 MAX_PRICE = 0.95
-MIN_EDGE_C = 4.0            # 纯买一（仅 REQUIRE_TOP_IMPROVE=False 时回退）开单优势门槛
+MIN_EDGE_C = 3.0            # 纯买一（仅 REQUIRE_TOP_IMPROVE=False 时回退）开单优势门槛（去假漂移后校准）
 IMPROVE_MIN_SPREAD = 0.02   # 仅盘口价差 >= 2¢ 时允许温和垫 +1¢ 抢买一队首
 IMPROVE_STEP_PX = 0.01      # 最多垫 +1¢，且严格 <= ask1 - 1¢ (100% Post-Only)
-IMPROVE_MIN_EDGE_C = 3.0    # 垫 +1¢ 抢买一后的最低优势底线（原买一>=4¢ → 垫后仍>=3¢）
-REQUIRE_TOP_IMPROVE = False  # False: 允许1¢窄盘口回退纯买一(>=4¢)；True: 严格仅挂 +1¢ 抢队首(>=3¢)
+IMPROVE_MIN_EDGE_C = 2.0    # 垫 +1¢ 抢买一后的最低优势底线（无偏公允价校准）
+MAX_EDGE_C = 8.0            # 离谱分歧保护：模型高出挂单价 >8¢ 拒单，防突发消息/基差异常
+REQUIRE_TOP_IMPROVE = True  # 默认 True: 只抢宽盘口 +1¢ 队首，可在 .env 配 REQUIRE_TOP_IMPROVE=false 一键回退
+ENTRY_MIN_BOOK_OBI = -0.15  # Predict.fun 本盘口前三档 OBI 底线（卖压压顶不伸手接）
 MIN_SPREAD = 0.005
 MAX_SPREAD = 0.15
 MIN_ELAPSED_S = 5.0
@@ -63,13 +65,18 @@ V5_MAX_L1_PULL = 0.25
 
 TTL_MS = 15_000
 CANCEL_END_LEFT_S = 12.0
+CANCEL_BOOK_L1_PULL = 0.35      # 同价位大单陪跑抽梯 >=35% 立刻快撤
+CANCEL_BOOK_L1_MIN_PEAK = 20.0  # 陪跑峰深度底线（并 >= 3x 自身份额），防小单自触发
 CANCEL_XEX_BPS = -1.2
 CANCEL_PERP_BPS = -1.5
 CANCEL_PERP_OBI = -0.50
 CANCEL_PERP_OFI = -0.35
+CANCEL_PERP_FAST_OBI = -0.60       # 永续快速通道：挂单簿极度逆向 + 价格同步逆向，不等慢5s OFI
+CANCEL_PERP_FAST_LEAD_BPS = -0.5
 CANCEL_MOM3_BPS = -2.0
-CANCEL_DP_C = -1.8
-CANCEL_EDGE_C = 1.2
+CANCEL_SPOT_DROP_BPS = -1.2     # 挂单后现货回撤 >=1.2bp 立刻急撤，根治冲高回落 mom3 致盲
+CANCEL_DP_C = -1.2
+CANCEL_EDGE_C = 0.8
 CANCEL_DRIFT_PX = 0.02
 
 ENTRY_THROTTLE_MS = 180
@@ -142,6 +149,11 @@ class L1PullState:
             return 1.0
         val = max(0.0, min(1.0, 1.0 - sa[1] / self.dn_l1_peak))
         return val if math.isfinite(val) else None
+
+    def peak_depth(self, side_sign: int) -> float:
+        """Current 1.2s rolling peak L1 depth on the requested side."""
+        pk = self.up_l1_peak if side_sign > 0 else self.dn_l1_peak
+        return pk if (math.isfinite(pk) and pk > 0.0) else 0.0
 
 
 @dataclass(frozen=True)
@@ -335,6 +347,7 @@ def build_feature_snapshot_json(ctx: MarketContext, now_ms: int, p_up: float | N
         "ts": now_ms,
         "left_s": round(max(0.0, (ctx.end_ms - now_ms) / 1000.0), 1),
         "px": round(px, 4),
+        "spot_mid": round(ctx.spot_mid, 6) if (math.isfinite(ctx.spot_mid) and ctx.spot_mid > 0.0) else None,
         "imp_c": round((px - sb) * 100.0, 1) if sb > 0 else 0.0,
         "s_bid": round(sb, 4),
         "s_ask": round(sa, 4),
@@ -392,17 +405,23 @@ def evaluate_v5e_cancel(
     p_side = (p_up if s > 0 else (1.0 - p_up)) if p_up is not None else None
     edge_c = ((p_side - px) * 100.0) if p_side is not None else None
 
-    # Decouple spot_shield Δp from perp_obi_5 / front_flow flicker: compare pure spot baseline prob!
+    # Extract placement baseline (`p_spot` and `spot_mid`) from ctx_place_json (zero schema change)
     p_spot_at_place: float | None = None
+    spot_at_place: float | None = None
     raw_ctx_place = order.get("ctx_place_json")
     if raw_ctx_place:
         try:
             parsed_ctx = json.loads(str(raw_ctx_place))
-            v_ps = parsed_ctx.get("p_spot") if isinstance(parsed_ctx, dict) else None
-            if v_ps is not None and math.isfinite(float(v_ps)):
-                p_spot_at_place = float(v_ps)
+            if isinstance(parsed_ctx, dict):
+                v_ps = parsed_ctx.get("p_spot")
+                if v_ps is not None and math.isfinite(float(v_ps)):
+                    p_spot_at_place = float(v_ps)
+                v_sm = parsed_ctx.get("spot_mid")
+                if v_sm is not None and math.isfinite(float(v_sm)) and float(v_sm) > 0.0:
+                    spot_at_place = float(v_sm)
         except Exception:
             p_spot_at_place = None
+            spot_at_place = None
     if p_spot_at_place is None:
         p_spot_at_place = p_at_place
     p_spot_up_now = compute_v5e_p_spot_up(ctx, now_ms)
@@ -412,6 +431,24 @@ def evaluate_v5e_cancel(
         if (p_spot_side_now is not None and p_spot_at_place is not None)
         else None
     )
+    spot_drop_bps: float | None = None
+    if spot_at_place is not None and math.isfinite(ctx.spot_mid) and ctx.spot_mid > 0.0:
+        spot_drop_bps = ((ctx.spot_mid - spot_at_place) / spot_at_place) * 10_000.0 * s
+
+    # 1) Companion whale L1 rug-pull shield (only when book is at/below our price & peak >= max(20, 3x own shares))
+    if ctx.book is not None:
+        sb_now, _, _, _ = side_book(ctx.book, s)
+        if sb_now > 0.0 and sb_now <= px + 1e-4:
+            order_sh = float(order.get("shares") or 0.0)
+            min_peak = max(CANCEL_BOOK_L1_MIN_PEAK, 3.0 * order_sh)
+            l1_pk = ctx.l1_state.peak_depth(s)
+            l1_pull_now = ctx.l1_state.pull_ratio_strict(ctx.book, s)
+            if l1_pk >= min_peak and l1_pull_now is not None and l1_pull_now >= CANCEL_BOOK_L1_PULL:
+                return CancelSignal(
+                    "book_shield",
+                    f"盘口买一抽梯快撤(pull={l1_pull_now*100:.0f}%>=35% peak={l1_pk:.0f})",
+                    True,
+                )
 
     if xex_s is not None and xex_s <= CANCEL_XEX_BPS:
         return CancelSignal("xex_shield", f"OKX/Bybit逆向急跳({xex_s:+.2f}bp)", True)
@@ -419,10 +456,20 @@ def evaluate_v5e_cancel(
         return CancelSignal("perp_shield", f"永续逆向脉冲({perp_s:+.2f}bp)", True)
     if (p_obi_s is not None and p_obi_s <= CANCEL_PERP_OBI) and (p_ofi_s is not None and p_ofi_s <= CANCEL_PERP_OFI):
         return CancelSignal("perp_shield", f"永续深度+OFI逆向翻转({p_obi_s:+.2f}/{p_ofi_s:+.2f})", True)
-    if (mom3_s is not None and mom3_s <= CANCEL_MOM3_BPS) or (dp_spot_c is not None and dp_spot_c <= CANCEL_DP_C):
-        return CancelSignal("spot_shield", f"币安急跳快撤(mom3={mom3_s or 0:+.2f}bp Δp_spot={dp_spot_c or 0:+.1f}¢)", True)
+    if (p_obi_s is not None and p_obi_s <= CANCEL_PERP_FAST_OBI) and (perp_s <= CANCEL_PERP_FAST_LEAD_BPS):
+        return CancelSignal("perp_shield", f"永续深度+价差快速逆向({p_obi_s:+.2f}/{perp_s:+.2f}bp)", True)
+    if (
+        (mom3_s is not None and mom3_s <= CANCEL_MOM3_BPS)
+        or (spot_drop_bps is not None and spot_drop_bps <= CANCEL_SPOT_DROP_BPS)
+        or (dp_spot_c is not None and dp_spot_c <= CANCEL_DP_C)
+    ):
+        return CancelSignal(
+            "spot_shield",
+            f"币安急跳快撤(mom3={mom3_s or 0:+.2f}bp dSpot={spot_drop_bps or 0:+.2f}bp Δp_spot={dp_spot_c or 0:+.1f}¢)",
+            True,
+        )
     if edge_c is not None and edge_c < CANCEL_EDGE_C:
-        return CancelSignal("edge_decay", f"模型优势跌破撤线({edge_c:+.1f}¢<1.2¢)", False)
+        return CancelSignal("edge_decay", f"模型优势跌破撤线({edge_c:+.1f}¢<{CANCEL_EDGE_C:.1f}¢)", False)
 
     if is_book_event and ctx.book is not None:
         sb, _, _, _ = side_book(ctx.book, s)
@@ -497,9 +544,10 @@ def evaluate_v5e_entry(
     best_e = -1e9
     reject_notes: list[str] = []
 
+    req_top_improve = bool(getattr(cfg, "require_top_improve", REQUIRE_TOP_IMPROVE))
     for s, (sb, sa, sm, l1d) in side_books.items():
         p_side = p_up if s > 0 else (1.0 - p_up)
-        if REQUIRE_TOP_IMPROVE:
+        if req_top_improve:
             # 严格仅挂 +1¢ 抢队首：禁用纯买一回退，彻底避开 1¢ 窄盘口巨鲸 FIFO 队尾毒流
             if (sa - sb) < IMPROVE_MIN_SPREAD - 1e-6:
                 reject_notes.append(f"{'UP' if s>0 else 'DN'} 窄盘口不排队尾({(sa-sb)*100:.0f}¢)")
@@ -509,9 +557,9 @@ def evaluate_v5e_entry(
                 continue
             req_edge = IMPROVE_MIN_EDGE_C
         else:
-            # A/B 回退模式（REQUIRE_TOP_IMPROVE=False）：
-            # - 1¢ 窄盘口：挂纯买一，要求 edge >= MIN_EDGE_C (4.0¢)
-            # - >= 2¢ 宽盘口：若垫 +1¢ 后仍满足 edge >= IMPROVE_MIN_EDGE_C (3.0¢) 且严格 <= ask1 - 1¢，则挂 bid1 + 1¢；否则回退纯买一
+            # 回退模式（REQUIRE_TOP_IMPROVE=False）：
+            # - 1¢ 窄盘口：挂纯买一，要求 edge >= MIN_EDGE_C (3.0¢)
+            # - >= 2¢ 宽盘口：若垫 +1¢ 后仍满足 edge >= IMPROVE_MIN_EDGE_C (2.0¢) 且严格 <= ask1 - 1¢，则挂 bid1 + 1¢；否则回退纯买一
             px = sb
             req_edge = MIN_EDGE_C
             if (sa - sb) >= IMPROVE_MIN_SPREAD - 1e-6:
@@ -529,8 +577,18 @@ def evaluate_v5e_entry(
         if edge_c < req_edge:
             reject_notes.append(f"{'UP' if s>0 else 'DN'} edge={edge_c:+.1f}¢<{req_edge:.0f}¢")
             continue
+        if edge_c > MAX_EDGE_C:
+            reject_notes.append(f"{'UP' if s>0 else 'DN'} 离谱分歧拒单(edge={edge_c:+.1f}¢>{MAX_EDGE_C:.0f}¢)")
+            continue
         if edge_c <= best_e:
             continue
+        # 本盘口前三档 OBI 保护：卖压明显压顶不伸手接飞刀
+        raw_bk_obi = bk.obi(3)
+        if raw_bk_obi is not None and math.isfinite(raw_bk_obi):
+            bk_obi_s = float(raw_bk_obi) * s
+            if bk_obi_s < ENTRY_MIN_BOOK_OBI:
+                reject_notes.append(f"{'UP' if s>0 else 'DN'} 本盘口卖压逆向(obi={bk_obi_s:+.2f})")
+                continue
         # 前置急撤盾对齐：若下单瞬间已触发任一外部逆向撤单线，直接拦在门外，避免发单10ms原地自撤并白罚3秒冷静期
         if ctx.xex_lead_bps is not None and ctx.xex_lead_bps * s < ENTRY_XEX_MIN_BPS:
             reject_notes.append(f"{'UP' if s>0 else 'DN'} xex逆向({ctx.xex_lead_bps*s:+.2f}bp)")
@@ -543,6 +601,9 @@ def evaluate_v5e_entry(
         p_ofi_s = (ctx.perp_ofi_5s * s) if ctx.perp_ofi_5s is not None else None
         if (p_obi_s is not None and p_obi_s <= CANCEL_PERP_OBI) and (p_ofi_s is not None and p_ofi_s <= CANCEL_PERP_OFI):
             reject_notes.append(f"{'UP' if s>0 else 'DN'} 永续深度+OFI逆向({p_obi_s:+.2f}/{p_ofi_s:+.2f})")
+            continue
+        if (p_obi_s is not None and p_obi_s <= CANCEL_PERP_FAST_OBI) and (perp_s <= CANCEL_PERP_FAST_LEAD_BPS):
+            reject_notes.append(f"{'UP' if s>0 else 'DN'} 永续深度+价差逆向({p_obi_s:+.2f}/{perp_s:+.2f}bp)")
             continue
         mom3_s = (ctx.mom_3s_bps * s) if ctx.mom_3s_bps is not None else None
         if mom3_s is not None and mom3_s <= CANCEL_MOM3_BPS:
@@ -558,7 +619,7 @@ def evaluate_v5e_entry(
         chosen_tuple = (px, sb, sa, edge_c, p_side, sh.l1_pull, sh.iv_ratio)
 
     if chosen_s == 0 or chosen_tuple is None:
-        empty_msg = "无满足[50-95¢]与+1¢抢队首方向" if REQUIRE_TOP_IMPROVE else "无满足[50-95¢]与Edge>=4¢方向"
+        empty_msg = "无满足[50-95¢]与+1¢抢队首方向" if req_top_improve else f"无满足[50-95¢]与Edge>={MIN_EDGE_C:.0f}¢方向"
         return None, ("；".join(reject_notes[:2]) if reject_notes else empty_msg)
 
     px, sb, sa, edge_c, p_side, l1_pull, iv_ratio = chosen_tuple

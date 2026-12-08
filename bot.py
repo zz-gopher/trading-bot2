@@ -27,12 +27,12 @@ import sqlite3
 import sys
 import time
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from chain_ops import AutoRedeemer, BnbChainClient, bnb_text
-from config import ALL_SPECS, BEIJING, Config, MarketSpec
+from config import ALL_MARKET_KEYS, ALL_SPECS, BEIJING, Config, MarketSpec
 from console import WebConsoleServer
 from feeds import (
     BinancePerpFeed,
@@ -181,6 +181,7 @@ class V5ELiveBot:
         self.windows: dict[str, WindowState] = {}
         self.market_id_to_key: dict[str, str] = {}
         self.candles_1m: dict[str, list[list]] = {}
+        self.candles_15m: dict[str, list[list]] = {}
         self.shapes: dict[str, VolShape] = {}
         self.vol_multi: dict[str, MultiScaleVol] = {}
         self.shape_at: dict[str, float] = {}
@@ -392,6 +393,7 @@ class V5ELiveBot:
             if force or mono - self.shape_at.get(sym, 0.0) >= 3600.0:
                 try:
                     c15 = await self.spot.klines(sym, "15m", limit=1000)
+                    self.candles_15m[sym] = c15
                     sh = build_vol_shape(c15, now_ms)
                     if sh is not None:
                         self.shapes[sym] = sh
@@ -403,7 +405,12 @@ class V5ELiveBot:
                 try:
                     c1 = await self.spot.klines(sym, "1m", limit=260)
                     self.candles_1m[sym] = c1
-                    vm = compute_multiscale_vol(c1, now_ms=now_ms, shape=self.shapes.get(sym))
+                    vm = compute_multiscale_vol(
+                        c1,
+                        now_ms=now_ms,
+                        shape=self.shapes.get(sym),
+                        candles_15m=self.candles_15m.get(sym),
+                    )
                     if vm is not None:
                         self.vol_multi[sym] = vm
                     self.vol_at[sym] = mono
@@ -1539,7 +1546,7 @@ class V5ELiveBot:
 
     # --- Background Loops ---
     async def express_loop(self) -> None:
-        urgent_coalesce_s = 0.010
+        urgent_coalesce_s = 0.002
         place_debounce_s = ENTRY_THROTTLE_MS / 1000.0
         while not self.stopping.is_set():
             now_m = time.monotonic()
@@ -1614,7 +1621,7 @@ class V5ELiveBot:
             await asyncio.sleep(0)
 
     def backfill_markouts(self) -> None:
-        """Pure-local 5s/30s markout backfill (0 network I/O, called every 1s for tight shadow parity)."""
+        """Pure-local 5s/30s/120s markout backfill (0 network I/O, called every 1s)."""
         now_ms = self.now_ms()
         active_slugs = [ws.slug for ws in self.windows.values() if ws.book is not None]
         if not active_slugs:
@@ -1636,6 +1643,8 @@ class V5ELiveBot:
                     self.ledger.update_markout(int(fl["fill_id"]), 5, mo_c)
                 if fl["markout_30s_c"] is None and age >= 30_000:
                     self.ledger.update_markout(int(fl["fill_id"]), 30, mo_c)
+                if fl.get("markout_120s_c") is None and age >= 120_000:
+                    self.ledger.update_markout(int(fl["fill_id"]), 120, mo_c)
 
     async def backfill_markouts_and_settle(self) -> None:
         self.backfill_markouts()
@@ -1967,6 +1976,9 @@ class V5ELiveBot:
             "account": dict(self._last_chain_info),
             "auto_redeem_enabled": bool(self.cfg.live_redeem_enabled),
             "last_redeem": dict(self._last_redeem_info),
+            "available_markets": list(ALL_MARKET_KEYS),
+            "active_markets": list(self.cfg.markets),
+            "require_top_improve": bool(self.cfg.require_top_improve),
             "markets": mkt_rows,
             "active_orders": [
                 {
@@ -2056,6 +2068,116 @@ class V5ELiveBot:
                     await self._execute_live_cancels_http(live_oid_c, live_rec_c, now_c)
                 self.refresh_console_snapshot()
                 return {"ok": True, "message": "已发送单笔撤单"}
+
+            if action == "set_markets":
+                raw_mkts = data.get("markets")
+                if raw_mkts is not None:
+                    if not isinstance(raw_mkts, list):
+                        return {"ok": False, "message": "markets 必须为数组"}
+                    req_set: set[str] = set()
+                    for item in raw_mkts:
+                        k = str(item or "").strip().upper()
+                        if k not in ALL_SPECS:
+                            return {"ok": False, "message": f"不允许的市场 {k!r}：仅允许 {','.join(ALL_MARKET_KEYS)}"}
+                        req_set.add(k)
+                    if not req_set:
+                        return {"ok": False, "message": "至少需要保留 1 个启用市场"}
+                    new_mkts = tuple(k for k in ALL_MARKET_KEYS if k in req_set)
+                else:
+                    new_mkts = self.cfg.markets
+
+                raw_rti = data.get("require_top_improve")
+                if raw_rti is not None:
+                    if isinstance(raw_rti, bool):
+                        new_rti = raw_rti
+                    elif isinstance(raw_rti, str) and raw_rti.strip().lower() in ("true", "false", "1", "0"):
+                        new_rti = raw_rti.strip().lower() in ("true", "1")
+                    else:
+                        return {"ok": False, "message": "require_top_improve 必须为布尔值"}
+                else:
+                    new_rti = self.cfg.require_top_improve
+
+                live_oid_c: list[tuple[dict[str, Any], str, str, str | None]] = []
+                live_rec_c: list[tuple[dict[str, Any], str, str, str | None]] = []
+                cancelled_n = 0
+                now_c = 0
+                added_keys: list[str] = []
+                removed_keys: list[str] = []
+
+                async with self.decision_lock:
+                    now_c = self.now_ms()
+                    old_set = set(self.cfg.markets)
+                    new_set = set(new_mkts)
+                    removed_keys = sorted(old_set - new_set)
+                    added_keys = sorted(new_set - old_set)
+
+                    if removed_keys:
+                        rem_set = set(removed_keys)
+                        to_cancel = [
+                            o for o in self.ledger.active_orders(self.mode)
+                            if str(o.get("spec_key") or "").upper() in rem_set
+                        ]
+                        cancelled_n = len(to_cancel)
+                        if to_cancel:
+                            if self.mode == "live":
+                                batch = [(o, "ops", "控制台动态停用该市场撤单", None) for o in to_cancel]
+                                live_oid_c, live_rec_c = self._prepare_live_cancels_locked(batch, now_c)
+                            else:
+                                with self.ledger.batch():
+                                    for o in to_cancel:
+                                        self.ledger.update_order(
+                                            str(o["order_hash"]),
+                                            status="cancelled",
+                                            cancel_sent_ms=now_c,
+                                            cancelled_ms=now_c,
+                                            cancel_rtt_ms=0,
+                                            cancel_source="ops",
+                                            cancel_reason="控制台动态停用该市场撤单",
+                                            error="控制台动态停用该市场撤单",
+                                            event="cancelled",
+                                            now_ms=now_c,
+                                        )
+                        for rk in removed_keys:
+                            self.windows.pop(rk, None)
+                            self.dirty_keys.discard(rk)
+                            self._pending_place_keys.discard(rk)
+                            self._pending_urgent_keys.discard(rk)
+                            self._force_entry_keys.discard(rk)
+                            self._book_dirty_keys.discard(rk)
+                            self._pending_book_dirty_keys.discard(rk)
+
+                    self.cfg = replace(self.cfg, markets=new_mkts, require_top_improve=new_rti)
+                    self.specs = self.cfg.active_specs()
+                    for ak in added_keys:
+                        self.dirty_keys.add(ak)
+                    # Immediately prune Predict WS wanted list for removed markets
+                    wanted_ids: set[str] = set()
+                    new_map: dict[str, str] = {}
+                    for spec in self.specs:
+                        ws_cur = self.windows.get(spec.key)
+                        if ws_cur is not None and ws_cur.meta is not None:
+                            wanted_ids.add(ws_cur.meta.market_id)
+                            new_map[ws_cur.meta.market_id] = spec.key
+                    self.market_id_to_key = new_map
+                    self.predict_ws.set_wanted(wanted_ids)
+                    self._refresh_active_keys()
+
+                if live_oid_c or live_rec_c:
+                    await self._execute_live_cancels_http(live_oid_c, live_rec_c, now_c)
+                if added_keys:
+                    asyncio.create_task(self.roll_and_discover(), name="v5e-dynamic-discover")
+                self.express_event.set()
+                self.refresh_console_snapshot()
+                mode_lbl = "仅宽盘口+1¢抢队首" if new_rti else "允许1¢窄盘口纯买一"
+                canc_msg = f"（停用 {', '.join(removed_keys)} 已撤 {cancelled_n} 笔）" if cancelled_n else ""
+                LOG.info("[控制台动态配置] markets=%s require_top_improve=%s removed=%s added=%s cancelled=%d",
+                         ",".join(new_mkts), new_rti, removed_keys, added_keys, cancelled_n)
+                return {
+                    "ok": True,
+                    "message": f"已热生效：{', '.join(new_mkts)}{canc_msg} ｜ 挂单模式：{mode_lbl}",
+                    "active_markets": list(new_mkts),
+                    "require_top_improve": new_rti,
+                }
 
             if action == "redeem":
                 if self.mode != "live" or self.redeemer is None:

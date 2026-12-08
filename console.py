@@ -92,13 +92,15 @@ def _read_history_ro(db_path: Path, mode: str, log_path: Path) -> dict[str, Any]
         try:
             con = sqlite3.connect(uri, uri=True, timeout=2.0)
             con.row_factory = sqlite3.Row
+            f_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(fills)").fetchall()}
+            mo120_sel = "markout_120s_c" if "markout_120s_c" in f_cols else "NULL AS markout_120s_c"
             fills = [
                 dict(r)
                 for r in con.execute(
-                    """
+                    f"""
                     SELECT fill_id, fill_ms, slug, spec_key, side, shares, price, notional_u,
                            source, place_rtt_ms, slip_at_fill_c, is_hard_fill,
-                           markout_5s_c, markout_30s_c, outcome, realized_pnl_u
+                           markout_5s_c, markout_30s_c, {mo120_sel}, outcome, realized_pnl_u
                     FROM fills WHERE mode = ?
                     ORDER BY fill_id DESC LIMIT 80
                     """,
@@ -285,6 +287,13 @@ body.locked .main-area{display:none}
 #toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);max-width:92vw;padding:10px 15px;border-radius:10px;background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow);display:none;z-index:20;font-size:13px}
 #toast.ok{border-color:var(--ok);color:var(--ok)}#toast.bad{border-color:var(--bad);color:var(--bad)}
 .pos{color:var(--ok)}.neg{color:var(--bad)}
+.mkt-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:9px;margin-top:8px}
+.mkt-card{border:1px solid var(--line);border-radius:11px;padding:10px 11px;background:var(--bg);display:flex;flex-direction:column;gap:6px;transition:border-color .15s,background .15s}
+.mkt-card.on{border-color:var(--ok);background:var(--card)}
+.mkt-card.off{opacity:.72}
+.mkt-card .top{display:flex;justify-content:space-between;align-items:center;gap:6px}
+.mkt-card .title{font-weight:750;font-size:14px}
+.mkt-card .info{font-size:12px;color:var(--muted);min-height:18px}
 </style></head>
 <body><div class="wrap">
 <header>
@@ -334,7 +343,25 @@ body.locked .main-area{display:none}
       </section>
 
       <section class="card">
-        <div class="hd"><h2>V5-E 三币 15m 盘口与 Fail-Closed 物理盾</h2><span class="mut">策略阈值已锁死，严禁热改</span></div>
+        <div class="hd">
+          <h2>市场动态开关 <span class="st" id="mktActiveBadge">—</span></h2>
+          <span class="mut">实时热生效 · 重启按 .env 恢复</span>
+        </div>
+        <div class="mkt-grid" id="mktCards"></div>
+        <div class="row" style="justify-content:space-between;margin-top:10px;padding-top:8px;border-top:1px solid var(--line)">
+          <div class="row" style="margin-top:0">
+            <button id="btnOnlyBtc" class="sm pri">仅开 BTC-15M</button>
+            <button id="btnAllMkts" class="sm">全开三币 15m</button>
+          </div>
+          <div class="row" style="margin-top:0">
+            <span class="mut">挂单模式：</span>
+            <button id="btnToggleImprove" class="sm">—</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="hd"><h2>15m 实时盘口与物理盾状态</h2><span class="mut">定价四尺度HAR+无打折IV · df=6.5</span></div>
         <div class="tbl" id="mktTable"></div>
       </section>
 
@@ -576,10 +603,81 @@ function renderState() {
   addKv(rkv, "BNB-15M", `$${Number((lims.BNB||{}).order_usd||0).toFixed(2)} / 笔 × 最多 ${(lims.BNB||{}).max_fills||2} 笔`);
   addKv(rkv, "单局三币上限", `$${Number(rk.max_slot_risk_usd||0).toFixed(2)} ｜ 跨窗口总敞口上限 $${Number(rk.max_open_usd||0).toFixed(2)}`);
   addKv(rkv, "总止损硬停机", `-$${Number(rk.max_total_loss_usd||50).toFixed(2)} (触发写锁文件 + exit 0，systemd 绝不自动重启)`);
-  addKv(rkv, "V5-E 物理盾", "纯15m · 纯买一0垫价 · edge≥4¢ · left≥300s · σ≤1.50 · IV/σ≤1.35 · L1抽梯≤25% · 固定15s TTL");
+  const impTxt = state.require_top_improve ? "仅宽盘口+1¢抢队首(edge≥2¢)" : "宽盘口+1¢(≥2¢)/窄盘口纯买一(≥3¢)";
+  addKv(rkv, "当前策略规则", `四尺度HAR+无打折IV(df=6.5) · ${impTxt} · edge≤8¢ · OBI≥-0.15 · left≥300s · 抽梯/回撤/永续快撤`);
 
+  renderMarketCards();
   renderMarkets();
   renderOrders();
+}
+
+function renderMarketCards() {
+  const box = $("mktCards");
+  if (!box) return;
+  const avail = (state && state.available_markets) || ["BTC-15M", "ETH-15M", "BNB-15M"];
+  const active = (state && state.active_markets) || [];
+  const activeSet = new Set(active);
+  const byKey = {};
+  for (const r of ((state && state.markets) || [])) byKey[r.spec_key] = r;
+  const lims = ((state && state.risk && state.risk.assets) || {});
+  const actOrdsByKey = {};
+  for (const o of ((state && state.active_orders) || [])) {
+    actOrdsByKey[o.spec_key] = (actOrdsByKey[o.spec_key] || 0) + 1;
+  }
+
+  $("mktActiveBadge").textContent = `已启用 ${active.length}/${avail.length}`;
+  $("mktActiveBadge").className = active.length > 0 ? "st ok" : "st warn";
+
+  const nodes = [];
+  for (const k of avail) {
+    const isOn = activeSet.has(k);
+    const asset = k.split("-")[0];
+    const lim = lims[asset] || {};
+    const live = byKey[k];
+    const ordN = actOrdsByKey[k] || 0;
+
+    const card = el("div", "mkt-card " + (isOn ? "on" : "off"));
+    const top = el("div", "top");
+    top.append(
+      el("span", "title num", k),
+      el("span", isOn ? "st ok" : "st", isOn ? "运行中" : "已停用"),
+    );
+    const specLine = el("div", "info num", `单笔 $${Number(lim.order_usd || 0).toFixed(2)} × ${lim.max_fills || 2} 笔${ordN ? ` · 挂单 ${ordN}` : ""}`);
+    let statTxt = "点击下方可随时热启用";
+    if (isOn) {
+      if (live && live.up_bid != null) {
+        const edgeTxt = live.best_edge_c != null ? `Edge ${live.best_edge_c >= 0 ? "+" : ""}${Number(live.best_edge_c).toFixed(1)}¢` : "Edge —";
+        statTxt = `UP ${(live.up_bid*100).toFixed(0)}/${(live.up_ask*100).toFixed(0)}¢ · ${edgeTxt} · ${Number(live.left_s||0).toFixed(0)}s`;
+      } else {
+        statTxt = (live && live.status_note) || "正在发现市场/订阅盘口…";
+      }
+    }
+    const statLine = el("div", "info num", statTxt);
+
+    const btn = el("button", "sm " + (isOn ? "warn" : "ok"), isOn ? "⏸ 停用此市场" : "▶️ 启用此市场");
+    if (isOn && active.length <= 1) {
+      btn.disabled = true;
+      btn.title = "至少保留 1 个启用市场";
+    } else {
+      btn.addEventListener("click", () => {
+        const next = isOn ? active.filter(x => x !== k) : avail.filter(x => activeSet.has(x) || x === k);
+        if (isOn && ordN > 0) {
+          if (!confirm(`停用 ${k} 将立即撤销该市场 ${ordN} 张活跃挂单，确定继续？`)) return;
+        }
+        sendAction({ action: "set_markets", markets: next }, true);
+      });
+    }
+    card.append(top, specLine, statLine, btn);
+    nodes.push(card);
+  }
+  box.replaceChildren(...nodes);
+
+  const rti = !!(state && state.require_top_improve);
+  const btnImp = $("btnToggleImprove");
+  if (btnImp) {
+    btnImp.textContent = rti ? "✅ 仅宽盘口 +1¢ 抢队首（点此切换允许1¢）" : "⚡ 允许 1¢ 窄盘口纯买一（点此切换仅抢队首）";
+    btnImp.className = "sm " + (rti ? "ok" : "warn");
+  }
 }
 
 function renderMarkets() {
@@ -587,7 +685,7 @@ function renderMarkets() {
   const rows = (state && state.markets) || [];
   if (!rows.length) { box.textContent = "等待市场发现…"; return; }
   const tbl = el("table");
-  tbl.innerHTML = "<thead><tr><th>市场</th><th>剩余</th><th>盘口 UP</th><th>p_xex</th><th>最佳Edge</th><th>σ_har</th><th>IV/σ</th><th>L1抽梯</th><th>本局笔数/风险</th><th>状态</th></tr></thead>";
+  tbl.innerHTML = "<thead><tr><th>市场</th><th>剩余</th><th>盘口 UP</th><th>公允 UP</th><th>最佳Edge</th><th>σ_har</th><th>IV/σ</th><th>L1抽梯</th><th>本局笔数/风险</th><th>状态</th></tr></thead>";
   const tb = el("tbody");
   for (const r of rows) {
     const tr = el("tr");
@@ -596,7 +694,7 @@ function renderMarkets() {
       el("td", "num", `${Number(r.left_s||0).toFixed(0)}s`),
       el("td", "num", r.up_bid != null ? `${(r.up_bid*100).toFixed(0)}/${(r.up_ask*100).toFixed(0)}¢` : "—"),
       el("td", "num", r.p_xex_up != null ? `${(r.p_xex_up*100).toFixed(1)}%` : "—"),
-      el("td", "num " + ((r.best_edge_c||0) >= 4 ? "pos" : ""), r.best_edge_c != null ? `${r.best_edge_c >= 0 ? "+" : ""}${Number(r.best_edge_c).toFixed(1)}¢ (${r.best_side||""})` : "—"),
+      el("td", "num " + ((r.best_edge_c||0) >= 2 && (r.best_edge_c||0) <= 8 ? "pos" : ""), r.best_edge_c != null ? `${r.best_edge_c >= 0 ? "+" : ""}${Number(r.best_edge_c).toFixed(1)}¢ (${r.best_side||""})` : "—"),
       el("td", "num " + ((r.sigma_har||0) > 1.5 ? "neg" : ""), r.sigma_har != null ? Number(r.sigma_har).toFixed(2) : "—"),
       el("td", "num " + (r.iv_ratio == null || r.iv_ratio > 1.35 ? "neg" : ""), r.iv_ratio != null ? Number(r.iv_ratio).toFixed(2) : "缺失"),
       el("td", "num " + (r.l1_pull == null || r.l1_pull > 0.25 ? "neg" : ""), r.l1_pull != null ? `${(r.l1_pull*100).toFixed(0)}%` : "缺失"),
@@ -662,7 +760,7 @@ function renderHistory() {
   const tbl = el("table");
   const tb = el("tbody");
   if (histTab === "fills") {
-    tbl.innerHTML = "<thead><tr><th>时间</th><th>市场</th><th>方向</th><th>成交价</th><th>成本</th><th>RTT</th><th>滑点/类型</th><th>5s MO</th><th>30s MO</th><th>结果/PnL</th></tr></thead>";
+    tbl.innerHTML = "<thead><tr><th>时间</th><th>市场</th><th>方向</th><th>成交价</th><th>成本</th><th>RTT</th><th>滑点/类型</th><th>5s MO</th><th>30s MO</th><th>120s MO</th><th>结果/PnL</th></tr></thead>";
     for (const f of (hist.fills || [])) {
       const tr = el("tr");
       const pnl = f.realized_pnl_u;
@@ -676,6 +774,7 @@ function renderHistory() {
         el("td", "num", f.slip_at_fill_c != null ? `${Number(f.slip_at_fill_c).toFixed(1)}¢ ${f.is_hard_fill ? "HARD" : "SOFT"}` : "—"),
         el("td", "num " + ((f.markout_5s_c||0) >= 0 ? "pos" : "neg"), f.markout_5s_c != null ? `${Number(f.markout_5s_c).toFixed(2)}¢` : "—"),
         el("td", "num " + ((f.markout_30s_c||0) >= 0 ? "pos" : "neg"), f.markout_30s_c != null ? `${Number(f.markout_30s_c).toFixed(2)}¢` : "—"),
+        el("td", "num " + ((f.markout_120s_c||0) >= 0 ? "pos" : "neg"), f.markout_120s_c != null ? `${Number(f.markout_120s_c).toFixed(2)}¢` : "—"),
         el("td", "num " + (pnl != null ? (pnl >= 0 ? "pos" : "neg") : ""), pnl != null ? `${(f.outcome||"").toUpperCase()} ${money(pnl)}` : "未结"),
       );
       tb.append(tr);
@@ -731,6 +830,17 @@ $("btnCancelAll").addEventListener("click", () => {
 });
 $("btnCheck").addEventListener("click", () => sendAction({ action: "check" }));
 $("btnRedeem").addEventListener("click", () => sendAction({ action: "redeem" }));
+$("btnOnlyBtc").addEventListener("click", () => {
+  sendAction({ action: "set_markets", markets: ["BTC-15M"] }, true);
+});
+$("btnAllMkts").addEventListener("click", () => {
+  const avail = (state && state.available_markets) || ["BTC-15M", "ETH-15M", "BNB-15M"];
+  sendAction({ action: "set_markets", markets: avail }, true);
+});
+$("btnToggleImprove").addEventListener("click", () => {
+  const cur = !!(state && state.require_top_improve);
+  sendAction({ action: "set_markets", require_top_improve: !cur }, true);
+});
 
 let exporting = false;
 async function exportLogs() {

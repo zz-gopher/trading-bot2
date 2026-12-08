@@ -30,7 +30,7 @@ FILL_CSV_HEADERS = [
     "fill_id", "fill_time_bjt", "mode", "strategy", "slug", "spec_key", "asset", "tf", "side",
     "shares", "price", "notional_u", "fee_u", "order_hash", "order_id", "source",
     "place_rtt_ms", "fill_book_mid", "slip_at_fill_c", "is_hard_fill",
-    "markout_5s_c", "markout_30s_c", "outcome", "realized_pnl_u",
+    "markout_5s_c", "markout_30s_c", "markout_120s_c", "outcome", "realized_pnl_u",
 ]
 
 
@@ -194,6 +194,7 @@ class Ledger:
             is_hard_fill INTEGER DEFAULT 0,
             markout_5s_c REAL,
             markout_30s_c REAL,
+            markout_120s_c REAL,
             outcome TEXT,
             realized_pnl_u REAL,
             ctx_json TEXT
@@ -227,6 +228,10 @@ class Ledger:
         CREATE INDEX IF NOT EXISTS idx_fills_order_hash ON fills(order_hash);
         CREATE INDEX IF NOT EXISTS idx_markets_end ON markets(end_ms);
         """)
+        # Backward-compatible schema migration for existing SQLite ledgers
+        fill_cols = {str(r[1]) for r in self.conn.execute("PRAGMA table_info(fills)").fetchall()}
+        if "markout_120s_c" not in fill_cols:
+            self.conn.execute("ALTER TABLE fills ADD COLUMN markout_120s_c REAL")
         self.conn.commit()
 
     def _ensure_csv_header(self) -> None:
@@ -735,7 +740,7 @@ class Ledger:
                 "" if place_rtt_ms is None else place_rtt_ms,
                 "" if fill_book_mid is None else f"{fill_book_mid:.4f}",
                 "" if slip_c is None else f"{slip_c:.3f}",
-                is_hard, "", "", outcome or "", "" if rpnl is None else f"{rpnl:.4f}",
+                is_hard, "", "", "", outcome or "", "" if rpnl is None else f"{rpnl:.4f}",
             ])
         self._commit_if_needed()
         return fid
@@ -746,11 +751,11 @@ class Ledger:
         ph = ",".join("?" for _ in slugs)
         rows = self.conn.execute(
             f"""
-            SELECT fill_id, slug, spec_key, side, fill_ms, price, markout_5s_c, markout_30s_c
+            SELECT fill_id, slug, spec_key, side, fill_ms, price, markout_5s_c, markout_30s_c, markout_120s_c
             FROM fills
             WHERE mode = ?
               AND slug IN ({ph})
-              AND (markout_5s_c IS NULL OR markout_30s_c IS NULL)
+              AND (markout_5s_c IS NULL OR markout_30s_c IS NULL OR markout_120s_c IS NULL)
               AND ? - fill_ms >= 5000
             """,
             (mode, *slugs, now_ms),
@@ -758,7 +763,14 @@ class Ledger:
         return [dict(r) for r in rows]
 
     def update_markout(self, fill_id: int, horizon_s: int, mo_c: float) -> None:
-        col = "markout_5s_c" if horizon_s == 5 else "markout_30s_c"
+        if horizon_s == 5:
+            col = "markout_5s_c"
+        elif horizon_s == 30:
+            col = "markout_30s_c"
+        elif horizon_s == 120:
+            col = "markout_120s_c"
+        else:
+            raise ValueError(f"Unsupported markout horizon_s={horizon_s}")
         self.conn.execute(f"UPDATE fills SET {col} = ? WHERE fill_id = ?", (round(float(mo_c), 3), int(fill_id)))
         self._commit_if_needed()
 
