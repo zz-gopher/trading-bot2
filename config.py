@@ -158,7 +158,7 @@ class Config:
     web_console_port: int
     web_token: str
     web_control_key: str
-    require_top_improve: bool = True
+    require_top_improve: bool = False
 
     @property
     def is_live(self) -> bool:
@@ -300,7 +300,7 @@ class Config:
             ),
             web_token=web_token,
             web_control_key=get("WEB_CONTROL_KEY", ""),
-            require_top_improve=_as_bool(get("REQUIRE_TOP_IMPROVE", "true"), True),
+            require_top_improve=_as_bool(get("REQUIRE_TOP_IMPROVE", "false"), False),
         )
 
     @classmethod

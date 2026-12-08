@@ -89,7 +89,7 @@ fi
 echo "=== [4/6] 窗口缝隙无感排空 (Drain) ==="
 if [ "$IS_ACTIVE" -eq 1 ] && [ "$CAN_PROBE_CONSOLE" -eq 1 ]; then
     if [ "$MODE_NOW" -eq 0 ]; then
-        echo "  等待当前 15m 窗口进入静默尾盘 (left_s < 300s，V5-E 本身禁止开新单，做到 0 漏单切换)..."
+        echo "  等待当前 15m 窗口进入静默尾盘 (left_s < 120s，本策略禁止开新单，做到 0 漏单切换)..."
         echo "  （如需紧急立刻切换，可按 Ctrl+C 后改用 ./deploy.sh --now）"
         WAIT_START="$(date +%s)"
         while true; do
@@ -98,7 +98,7 @@ if [ "$IS_ACTIVE" -eq 1 ] && [ "$CAN_PROBE_CONSOLE" -eq 1 ]; then
                 echo "  控制台暂未响应，直接进入 Drain 切换"
                 break
             fi
-            READY_SEAM="$(.venv/bin/python -c 'import json,sys; d=json.loads(sys.argv[1]); ls=float(d.get("min_left_s",0)); n=int((d.get("metrics") or {}).get("active_orders_n",0)); print("1" if (ls < 298.0 or d.get("paused") or d.get("draining")) and n == 0 else f"0:{ls:.0f}:{n}")' "$RAW_ST" 2>/dev/null || echo "1")"
+            READY_SEAM="$(.venv/bin/python -c 'import json,sys; d=json.loads(sys.argv[1]); ls=float(d.get("min_left_s",0)); n=int((d.get("metrics") or {}).get("active_orders_n",0)); print("1" if (ls < 118.0 or d.get("paused") or d.get("draining")) and n == 0 else f"0:{ls:.0f}:{n}")' "$RAW_ST" 2>/dev/null || echo "1")"
             if [ "$READY_SEAM" = "1" ]; then
                 echo "  已进入静默尾盘且当前无活跃挂单，执行无感切换！"
                 break

@@ -188,7 +188,7 @@ class TestConfigAndSizing(unittest.TestCase):
 
 class TestShadowParityAndShields(unittest.TestCase):
     def test_bit_for_bit_parity_with_model_vs_book_lab(self) -> None:
-        """Verify calibrated Stage-2 zero-drift 15m pricing invariants (`df=6.5`, un-discounted `max(har, iv)`)."""
+        """Verify calibrated Stage-2 v2 zero-drift 15m pricing invariants (`df=6.5`, pure 4-scale HAR)."""
         p_gold = quick_xex_lead_prob(
             spot_mid=50_080.0, line=50_000.0, left_s=600.0, sigma_har=0.55,
             deribit_iv=0.60, deribit_regime_ratio=1.0, vol_shape_ratio=1.05,
@@ -199,16 +199,15 @@ class TestShadowParityAndShields(unittest.TestCase):
             spot_mid=50_080.0, line=50_000.0, left_s=600.0, sigma_har=0.55,
             deribit_iv=0.60, deribit_regime_ratio=1.0, vol_shape_ratio=1.05,
         )
-        p_direct = bs_prob_up(50_080.0, 50_000.0, 0.60, 600.0, df=6.5)
+        p_direct = bs_prob_up(50_080.0, 50_000.0, 0.55, 600.0, df=6.5)
         self.assertIsNotNone(p_gold)
         self.assertIsNotNone(p_spot)
         self.assertIsNotNone(p_direct)
         assert p_gold is not None and p_spot is not None and p_direct is not None
-        # Zero fake drift: quick_xex_lead_prob == quick_spot_base_prob == bs_prob_up(..., max(har, iv), df=6.5)
+        # Zero fake drift & pure 4-scale sigma_har (decoupled from Deribit VRP inflation)
         self.assertAlmostEqual(p_gold, p_spot, places=12)
         self.assertAlmostEqual(p_gold, p_direct, places=12)
-        # Un-discounted vol prevents the old +2.6c overconfidence (old was 0.78137)
-        self.assertAlmostEqual(p_gold, 0.7553878358958998, places=12)
+        self.assertAlmostEqual(p_gold, 0.7739573147312351, places=12)
 
         rng = random.Random(20261205)
         for i in range(100):
@@ -247,47 +246,48 @@ class TestShadowParityAndShields(unittest.TestCase):
         ctx_ok = _make_ctx(now_ms=now_ms)
         self.assertTrue(check_v5e_physics_shield(ctx_ok, 1, 600.0).passed)
 
-        # 1) left_s < 300s blocked
-        self.assertFalse(check_v5e_physics_shield(ctx_ok, 1, 299.9).passed)
+        # 1) left_s < 120s blocked, 120.0s passes
+        self.assertFalse(check_v5e_physics_shield(ctx_ok, 1, 119.9).passed)
+        self.assertTrue(check_v5e_physics_shield(ctx_ok, 1, 120.0).passed)
         # 2) sigma_har > 1.50 blocked, NaN blocked
         self.assertFalse(check_v5e_physics_shield(_make_ctx(now_ms=now_ms, sigma_har=1.51), 1, 600.0).passed)
         self.assertFalse(check_v5e_physics_shield(_make_ctx(now_ms=now_ms, sigma_har=float("nan")), 1, 600.0).passed)
         # 3) Missing Deribit IV & missing regime ratio -> Fail-Closed!
         self.assertFalse(check_v5e_physics_shield(_make_ctx(now_ms=now_ms, deribit_iv=None, deribit_regime_ratio=None), 1, 600.0).passed)
-        # 4) Un-discounted iv_ratio (`deribit_iv / sigma_har`):
-        #    - Normal regime: sig_har=0.70, deribit_iv=0.90 -> 0.90 / 0.70 = 1.2857 <= 1.35 -> PASSES!
+        # 4) Un-discounted iv_ratio (`deribit_iv / sigma_har`, V5_MAX_IV_RATIO=1.60):
+        #    - Quiet Asian noon (sig_har=0.63, deribit_iv=0.863 -> 1.37 <= 1.60) -> PASSES!
         sh_norm = check_v5e_physics_shield(
-            _make_ctx(now_ms=now_ms, sigma_har=0.70, deribit_iv=0.90, vol_shape_ratio=0.85), 1, 600.0
+            _make_ctx(now_ms=now_ms, sigma_har=0.63, deribit_iv=0.863, vol_shape_ratio=0.85), 1, 600.0
         )
         self.assertTrue(sh_norm.passed)
-        self.assertAlmostEqual(sh_norm.iv_ratio or 0.0, 0.90 / 0.70, places=6)
-        #    - Elevated IV vs realized vol: sig_har=0.70, deribit_iv=1.15 -> 1.6429 > 1.35 -> BLOCKED (no 0.85*shape discount)!
+        self.assertAlmostEqual(sh_norm.iv_ratio or 0.0, 0.863 / 0.63, places=6)
+        #    - Elevated IV surge vs realized vol: sig_har=0.70, deribit_iv=1.15 -> 1.6429 > 1.60 -> BLOCKED!
         sh_quiet = check_v5e_physics_shield(
             _make_ctx(now_ms=now_ms, sigma_har=0.70, deribit_iv=1.15, vol_shape_ratio=0.85), 1, 600.0
         )
         self.assertFalse(sh_quiet.passed)
         self.assertAlmostEqual(sh_quiet.iv_ratio or 0.0, 1.15 / 0.70, places=6)
-        #    - Pre-event extreme IV surge: deribit_iv=2.00 -> 2.857 > 1.35 -> BLOCKED!
+        #    - Pre-event extreme IV surge: deribit_iv=2.00 -> 2.857 > 1.60 -> BLOCKED!
         sh_event = check_v5e_physics_shield(
             _make_ctx(now_ms=now_ms, sigma_har=0.70, deribit_iv=2.00, vol_shape_ratio=0.85), 1, 600.0
         )
         self.assertFalse(sh_event.passed)
-        self.assertGreater(sh_event.iv_ratio or 0.0, 1.35)
-        #    - Neutral shape (1.0): 0.85 / 0.50 = 1.70 > 1.35 -> BLOCKED!
+        self.assertGreater(sh_event.iv_ratio or 0.0, 1.60)
+        #    - Neutral shape (1.0): 0.85 / 0.50 = 1.70 > 1.60 -> BLOCKED!
         self.assertFalse(check_v5e_physics_shield(_make_ctx(now_ms=now_ms, sigma_har=0.50, deribit_iv=0.85), 1, 600.0).passed)
         #    - BNB proxy (deribit_iv=None): returns deribit_regime_ratio directly without double-dividing!
         sh_bnb_ok = check_v5e_physics_shield(
-            _make_ctx(now_ms=now_ms, asset="BNB", sigma_har=0.70, deribit_iv=None, deribit_regime_ratio=1.20, vol_shape_ratio=0.85),
-            1, 600.0,
-        )
-        self.assertTrue(sh_bnb_ok.passed)
-        self.assertAlmostEqual(sh_bnb_ok.iv_ratio or 0.0, 1.20, places=6)
-        sh_bnb_hi = check_v5e_physics_shield(
             _make_ctx(now_ms=now_ms, asset="BNB", sigma_har=0.70, deribit_iv=None, deribit_regime_ratio=1.40, vol_shape_ratio=0.85),
             1, 600.0,
         )
+        self.assertTrue(sh_bnb_ok.passed)
+        self.assertAlmostEqual(sh_bnb_ok.iv_ratio or 0.0, 1.40, places=6)
+        sh_bnb_hi = check_v5e_physics_shield(
+            _make_ctx(now_ms=now_ms, asset="BNB", sigma_har=0.70, deribit_iv=None, deribit_regime_ratio=1.65, vol_shape_ratio=0.85),
+            1, 600.0,
+        )
         self.assertFalse(sh_bnb_hi.passed)
-        self.assertAlmostEqual(sh_bnb_hi.iv_ratio or 0.0, 1.40, places=6)
+        self.assertAlmostEqual(sh_bnb_hi.iv_ratio or 0.0, 1.65, places=6)
         # 5) L1 depth missing (uninitialized L1PullState) -> Fail-Closed!
         self.assertFalse(check_v5e_physics_shield(_make_ctx(now_ms=now_ms, l1_state=L1PullState()), 1, 600.0).passed)
         # 6) L1 pull > 25% blocked
@@ -345,8 +345,9 @@ class TestShadowParityAndShields(unittest.TestCase):
         self.assertIsNotNone(sig)
         assert sig is not None
         self.assertEqual(sig.source, "spot_shield")
-        # edge < 0.8c triggers edge_decay (aligned with IMPROVE_MIN_EDGE_C=2.0c & CANCEL_DP_C=-1.2c)
-        sig = evaluate_v5e_cancel({**base_order, "model_p_at_place": 0.615}, ctx, now_ms, 0.607, is_book_event=False)
+        # edge < 0.0c triggers edge_decay (fair value dropped below our bid); +0.2c stays resting
+        self.assertIsNone(evaluate_v5e_cancel({**base_order, "model_p_at_place": 0.605}, ctx, now_ms, 0.602, is_book_event=False))
+        sig = evaluate_v5e_cancel({**base_order, "model_p_at_place": 0.605}, ctx, now_ms, 0.599, is_book_event=False)
         self.assertIsNotNone(sig)
         assert sig is not None
         self.assertEqual(sig.source, "edge_decay")
@@ -380,8 +381,8 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             self.assertGreaterEqual(intent.notional_u, 1.50 - 1e-6)
             self.assertLessEqual(intent.notional_u, 1.52)
 
-            # Verify REQUIRE_TOP_IMPROVE=False fallback (+1c improve on spread>=2c with edge>=2c, pure Bid1 fallback >=3c):
-            # 1) 1c spread (60/61c) with clean edge 5c (in [3c, 8c]) -> pure Bid1 (60c), never crosses ask1
+            # Verify REQUIRE_TOP_IMPROVE=False default (+1c improve on spread>=2c with edge>=0.5c, pure Bid1 fallback >=1.0c):
+            # 1) 1c spread (60/61c) with clean edge 5c (in [1c, 8c]) -> pure Bid1 (60c), never crosses ask1
             ctx_sp1 = _make_ctx(now_ms=now_ms, spot_mid=50_050.0, up_bid=0.60, up_ask=0.61)
             it_sp1, n_sp1 = evaluate_v5e_entry(
                 cfg, ctx_sp1, now_ms,
@@ -391,13 +392,21 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             self.assertIsNotNone(it_sp1, n_sp1)
             assert it_sp1 is not None
             self.assertAlmostEqual(it_sp1.price, 0.60)
-            # 1b) 1c spread (60/61c) with edge 2.5c (< 3c) -> BLOCKED (pure Bid1 requires >=3c)
+            # 1b) 1c spread (60/61c) with edge 0.8c (< 1.0c) -> BLOCKED (pure Bid1 requires >=1.0c), 1.2c passes
             it_sp1_blk, _ = evaluate_v5e_entry(
                 cfg, ctx_sp1, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.625,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.608,
             )
             self.assertIsNone(it_sp1_blk)
+            it_sp1_ok, n_sp1_ok = evaluate_v5e_entry(
+                cfg, ctx_sp1, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.612,
+            )
+            self.assertIsNotNone(it_sp1_ok, n_sp1_ok)
+            assert it_sp1_ok is not None
+            self.assertAlmostEqual(it_sp1_ok.price, 0.60)
             # 2) 4c spread (60/64c) with p_up=0.68 -> improves strictly +1c to 61c (NOT jumping to 63c)
             ctx_sp4 = _make_ctx(now_ms=now_ms, spot_mid=50_050.0, up_bid=0.60, up_ask=0.64)
             it_sp4, n_sp4 = evaluate_v5e_entry(
@@ -409,21 +418,21 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             assert it_sp4 is not None
             self.assertAlmostEqual(it_sp4.price, 0.61)
             self.assertAlmostEqual(it_sp4.edge_c, 7.0, places=4)
-            # 3) 2c spread (60/62c) with p_up=0.635 (improved edge 2.5c >= 2.0c) -> improves +1c to 61c!
+            # 3) 2c spread (60/62c) with p_up=0.618 (improved edge 0.8c >= 0.5c) -> improves +1c to 61c!
             it_i3, n_i3 = evaluate_v5e_entry(
                 cfg_strict, ctx_btc, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.635,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.618,
             )
             self.assertIsNotNone(it_i3, n_i3)
             assert it_i3 is not None
             self.assertAlmostEqual(it_i3.price, 0.61)
-            self.assertAlmostEqual(it_i3.edge_c, 2.5, places=4)
-            # 3b) 2c spread (60/62c) with p_up=0.625 (bid1 edge 2.5c < 3c, improved edge 1.5c < 2c) -> BLOCKED!
+            self.assertAlmostEqual(it_i3.edge_c, 0.8, places=4)
+            # 3b) 2c spread (60/62c) with p_up=0.608 (bid1 edge 0.8c < 1.0c, improved edge -0.2c < 0.5c) -> BLOCKED!
             it_blk, _ = evaluate_v5e_entry(
                 cfg, ctx_btc, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.625,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.608,
             )
             self.assertIsNone(it_blk)
             # 4) 2c spread at MAX_PRICE boundary (95/97c) with p_up=0.985 (edge 3.5c) -> px_imp=96c > 95c -> falls back to 95c when REQUIRE_TOP_IMPROVE=False!
@@ -436,7 +445,7 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             self.assertIsNotNone(it_cap, n_cap)
             assert it_cap is not None
             self.assertAlmostEqual(it_cap.price, 0.95)
-            # 4b) Default REQUIRE_TOP_IMPROVE=True: 1c spread & 95/97c fallback MUST be strictly blocked!
+            # 4b) Strict REQUIRE_TOP_IMPROVE=True: 1c spread & 95/97c fallback MUST be strictly blocked!
             it_sp1_strict, n_sp1_strict = evaluate_v5e_entry(
                 cfg_strict, ctx_sp1, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
@@ -2334,7 +2343,7 @@ class TestAuditRegressionGuards(unittest.TestCase):
                     await bot._maintain_live_infra()
                     self.assertEqual(cp_calls, 0)
 
-                    # (b) Quiet tail (120s left) BUT active order open -> MUST NOT checkpoint
+                    # (b) Quiet tail (60s left < 115s) BUT active order open -> MUST NOT checkpoint
                     oh = "0x" + "9" * 64
                     bot.ledger.record_order_prepared(
                         order_hash=oh, salt=909, mode="paper", strategy=STRATEGY_ID,
@@ -2343,12 +2352,12 @@ class TestAuditRegressionGuards(unittest.TestCase):
                         created_ms=en_ms - 400_000, expiry_ms=en_ms + 60_000, model_p_at_place=0.68,
                         edge_at_place_c=8.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
                     )
-                    bot.now_ms = lambda: en_ms - 120_000  # type: ignore[method-assign]
+                    bot.now_ms = lambda: en_ms - 60_000  # type: ignore[method-assign]
                     await bot._maintain_live_infra()
                     self.assertEqual(cp_calls, 0)
 
-                    # (c) Quiet tail (120s left) AND 0 active orders -> MUST checkpoint once!
-                    bot.ledger.update_order(oh, status="cancelled", cancelled_ms=en_ms - 130_000, now_ms=en_ms - 130_000)
+                    # (c) Quiet tail (60s left) AND 0 active orders -> MUST checkpoint once!
+                    bot.ledger.update_order(oh, status="cancelled", cancelled_ms=en_ms - 70_000, now_ms=en_ms - 70_000)
                     await bot._maintain_live_infra()
                     self.assertEqual(cp_calls, 1)
 

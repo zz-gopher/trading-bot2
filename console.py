@@ -361,7 +361,7 @@ body.locked .main-area{display:none}
       </section>
 
       <section class="card">
-        <div class="hd"><h2>15m 实时盘口与物理盾状态</h2><span class="mut">定价四尺度HAR+无打折IV · df=6.5</span></div>
+        <div class="hd"><h2>15m 实时盘口与物理盾状态</h2><span class="mut">定价纯四尺度HAR · df=6.5 · IV/σ≤1.60 事件熔断</span></div>
         <div class="tbl" id="mktTable"></div>
       </section>
 
@@ -603,8 +603,8 @@ function renderState() {
   addKv(rkv, "BNB-15M", `$${Number((lims.BNB||{}).order_usd||0).toFixed(2)} / 笔 × 最多 ${(lims.BNB||{}).max_fills||2} 笔`);
   addKv(rkv, "单局三币上限", `$${Number(rk.max_slot_risk_usd||0).toFixed(2)} ｜ 跨窗口总敞口上限 $${Number(rk.max_open_usd||0).toFixed(2)}`);
   addKv(rkv, "总止损硬停机", `-$${Number(rk.max_total_loss_usd||50).toFixed(2)} (触发写锁文件 + exit 0，systemd 绝不自动重启)`);
-  const impTxt = state.require_top_improve ? "仅宽盘口+1¢抢队首(edge≥2¢)" : "宽盘口+1¢(≥2¢)/窄盘口纯买一(≥3¢)";
-  addKv(rkv, "当前策略规则", `四尺度HAR+无打折IV(df=6.5) · ${impTxt} · edge≤8¢ · OBI≥-0.15 · left≥300s · 抽梯/回撤/永续快撤`);
+  const impTxt = state.require_top_improve ? "仅宽盘口+1¢抢队首(edge≥0.5¢)" : "宽盘口+1¢(≥0.5¢)/窄盘口纯买一(≥1.0¢)";
+  addKv(rkv, "当前策略规则", `纯四尺度HAR(df=6.5) · IV/σ≤1.60事件熔断 · ${impTxt} · edge≤8¢ · OBI≥-0.15 · left≥120s · 抽梯/回撤/永续快撤`);
 
   renderMarketCards();
   renderMarkets();
@@ -694,9 +694,9 @@ function renderMarkets() {
       el("td", "num", `${Number(r.left_s||0).toFixed(0)}s`),
       el("td", "num", r.up_bid != null ? `${(r.up_bid*100).toFixed(0)}/${(r.up_ask*100).toFixed(0)}¢` : "—"),
       el("td", "num", r.p_xex_up != null ? `${(r.p_xex_up*100).toFixed(1)}%` : "—"),
-      el("td", "num " + ((r.best_edge_c||0) >= 2 && (r.best_edge_c||0) <= 8 ? "pos" : ""), r.best_edge_c != null ? `${r.best_edge_c >= 0 ? "+" : ""}${Number(r.best_edge_c).toFixed(1)}¢ (${r.best_side||""})` : "—"),
+      el("td", "num " + ((r.best_edge_c||0) >= 0.5 && (r.best_edge_c||0) <= 8 ? "pos" : ""), r.best_edge_c != null ? `${r.best_edge_c >= 0 ? "+" : ""}${Number(r.best_edge_c).toFixed(1)}¢ (${r.best_side||""})` : "—"),
       el("td", "num " + ((r.sigma_har||0) > 1.5 ? "neg" : ""), r.sigma_har != null ? Number(r.sigma_har).toFixed(2) : "—"),
-      el("td", "num " + (r.iv_ratio == null || r.iv_ratio > 1.35 ? "neg" : ""), r.iv_ratio != null ? Number(r.iv_ratio).toFixed(2) : "缺失"),
+      el("td", "num " + (r.iv_ratio == null || r.iv_ratio > 1.60 ? "neg" : ""), r.iv_ratio != null ? Number(r.iv_ratio).toFixed(2) : "缺失"),
       el("td", "num " + (r.l1_pull == null || r.l1_pull > 0.25 ? "neg" : ""), r.l1_pull != null ? `${(r.l1_pull*100).toFixed(0)}%` : "缺失"),
       el("td", "num", `${r.fills_n||0}/${r.max_fills||2} ($${Number(r.market_risk_usd||0).toFixed(2)})`),
       el("td", "", r.status_note || "—"),

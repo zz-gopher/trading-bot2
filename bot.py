@@ -76,6 +76,8 @@ from pricing_v5e import (
 )
 from strategy_v5e import (
     ENTRY_THROTTLE_MS,
+    MAX_PRICE,
+    MIN_PRICE,
     NON_SHOCK_CANCEL_COOLDOWN_MS,
     NON_SHOCK_CANCEL_SOURCES,
     POST_CANCEL_BLIND_LOCK_MS,
@@ -1531,13 +1533,16 @@ class V5ELiveBot:
         if ctx.book is not None and p_up is not None:
             for s in (1, -1):
                 sb, sa, _, _ = side_book(ctx.book, s)
-                if sb > 0 and sa > sb:
+                if sb > 0 and sa > sb and (MIN_PRICE <= sb <= MAX_PRICE):
                     e = ((p_up if s > 0 else (1.0 - p_up)) - sb) * 100.0
                     if best_e is None or e > best_e:
                         best_e = e
                         best_s = s
+            # If neither bid is in [MIN_PRICE, MAX_PRICE] (e.g. >95c extreme tail), track favorite side for shield telemetry
+            if best_e is None:
+                best_s = 1 if p_up >= 0.5 else -1
         ws.last_best_edge_c = best_e
-        ws.last_best_side = "UP" if best_s > 0 else "DN"
+        ws.last_best_side = ("UP" if best_s > 0 else "DN") if best_e is not None else ""
         sh = check_v5e_physics_shield(ctx, best_s, left_s)
         ws.last_iv_ratio = sh.iv_ratio
         ws.last_l1_pull = sh.l1_pull

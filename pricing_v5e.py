@@ -1,9 +1,10 @@
-"""Calibrated 15m Pricing Math (`M1_HAR_t + Un-Discounted IV Floor`, `df=6.5`, Zero Fake Drift).
+"""Calibrated 15m Pricing Math (`Pure 4-Scale HAR + 0.65x 5m Jump Floor`, `df=6.5`, Zero Fake Drift).
 
 Validated across 4 months (37,478 OOS 1m evaluations + 1,138 BTC-15m MF2 head-to-head markets)
 and zero-tuning OOS on live Predict.fun BookMid snapshots:
 - Multi-scale HAR-RV: 25% 15m + 35% 60m + 25% 4h + 15% 24h, with conservative 0.65 * 5m upside jump floor.
-- Un-discounted Deribit IV floor: sigma_eff = max(sigma_har, deribit_iv) — removes 0.85 * VolShape discount.
+- Deribit IV decoupled from fair-value inflation: used strictly in `compute_iv_ratio` as an extreme
+  pre-event circuit breaker (prevents Deribit VRP / US-session IV from pulling quiet Asian hours toward 50%).
 - Zero millisecond drift: entry fair probability uses pure spot_mid (microstructure signals stay in shields).
 - Unit-variance Student-t tail: df = 6.5 (calibrated for 15m BTC binary options).
 """
@@ -324,15 +325,14 @@ def _effective_sigma_15m(
     deribit_iv: float | None = None,
     deribit_regime_ratio: float | None = None,
 ) -> float:
-    """Un-discounted effective volatility: `max(sigma_har, deribit_iv)` (never discounts vol downward)."""
-    s_har = max(0.08, min(3.00, float(sigma_har)))
-    if deribit_iv is not None and math.isfinite(deribit_iv) and deribit_iv > 0.0:
-        der_vol = max(0.10, min(3.00, float(deribit_iv)))
-        return max(s_har, der_vol)
-    if deribit_regime_ratio is not None and math.isfinite(deribit_regime_ratio) and deribit_regime_ratio > 0.0:
-        der_vol = max(0.10, min(3.00, s_har * min(1.80, max(0.60, float(deribit_regime_ratio)))))
-        return max(s_har, der_vol)
-    return s_har
+    """Calibrated 15m effective volatility: pure 4-scale HAR (+ 0.65x 5m jump floor).
+
+    Deribit IV (1d+ tenor with VRP & US-session premium) is intentionally NOT used as a floor inside
+    15m fair value so quiet Asian sessions are not distorted toward 50%; Deribit IV guards extreme
+    pre-event surges via `compute_iv_ratio` (`V5_MAX_IV_RATIO`).
+    """
+    del deribit_iv, deribit_regime_ratio
+    return max(0.08, min(3.00, float(sigma_har)))
 
 
 def quick_xex_lead_prob(
@@ -351,7 +351,7 @@ def quick_xex_lead_prob(
     spot_ofi_5s: float | None = None,
     mom_10s_bps: float | None = None,
 ) -> float | None:
-    """Calibrated zero-drift 15m UP probability (`max(sigma_har, deribit_iv)`, `df=6.5`).
+    """Calibrated zero-drift 15m UP probability (pure 4-scale `sigma_har`, `df=6.5`).
 
     Microstructure parameters are accepted for API compatibility but intentionally excluded from
     fair-value drift (they remain active in pre-trade gates and millisecond cancel shields).

@@ -2,22 +2,23 @@
 
 100% EXACT 1:1 STRATEGY PARITY WITH `model_vs_book_lab/shadow_lab.py` (`v5_e_xex_adapt`):
 - Allowed TFs: strictly `15m` ONLY (`BTC-15M`, `ETH-15M`, `BNB-15M`).
-- Pricing brain: 0-parameter `p_xex_lead` (`quick_xex_lead_prob`).
-- Entry: mild `+1c` top-of-book improve when `spread >= 2c` (`px = bid1 + 1c <= ask1 - 1c` and post-improve `edge >= 3.0c`; `REQUIRE_TOP_IMPROVE=False` allows `1c` spread / fallback to pure Bid1 with `edge >= 4.0c`), `price in [0.50, 0.95]`, `spread in [0.5c, 15c]`,
+- Pricing brain: calibrated zero-drift 4-scale HAR (`df=6.5`) via `quick_xex_lead_prob`; Deribit IV is used only for the `V5_MAX_IV_RATIO` circuit breaker.
+- Entry: mild `+1c` top-of-book improve when `spread >= 2c` (`px = bid1 + 1c <= ask1 - 1c` and post-improve `edge >= 0.5c`; default `REQUIRE_TOP_IMPROVE=False` allows `1c` spread / fallback to pure Bid1 with `edge >= 1.0c`), `edge <= 8.0c`, `book_obi3 >= -0.15`, `price in [0.50, 0.95]`, `spread in [0.5c, 15c]`,
   `elapsed_s >= 5.0s`, `xex_lead_bps * side_sign >= -1.0bp`.
 - Fail-Closed Pre-Trade Physical Shield (ANY missing/NaN/out-of-range value strictly blocks placement):
-  * `left_s >= 300.0s`
+  * `left_s >= 120.0s`
   * `0.05 < sigma_har <= 1.50`
-  * `0.0 < iv_ratio <= 1.35`
+  * `0.0 < iv_ratio <= 1.60`
   * `0.0 <= l1_pull <= 0.25`
-- Defensive Millisecond Cancel Shields (EXACT thresholds + EXACT fixed 15s TTL):
+- Defensive Millisecond Cancel Shields (+ fixed 15s TTL):
   * `left_s < 12.0s` or `slug != order.slug` -> `window_end`
   * `now_ms - created_ms >= 15_000` -> `ttl`
+  * `l1_pull >= 0.35` (peak >= max(20, 3*shares), bid1 <= px) -> `book_shield`
   * `xex_s <= -1.2bp` -> `xex_shield`
-  * `perp_s <= -1.5bp` -> `perp_shield`
+  * `perp_s <= -1.5bp` or (`perp_obi_5 * s <= -0.60` and `perp_s <= -0.5bp`) -> `perp_shield`
   * `perp_obi_5 * s <= -0.50` and `perp_ofi_5s * s <= -0.35` -> `perp_shield`
-  * `mom_3s_bps * s <= -2.0bp` or `dp_c <= -1.8c` -> `spot_shield`
-  * `edge_c < 1.2c` -> `edge_decay`
+  * `mom_3s_bps * s <= -2.0bp` or `spot_since_place <= -1.2bp` or `dp_c <= -1.2c` -> `spot_shield`
+  * `edge_c < 0.0c` -> `edge_decay`
   * `is_book_event` and `side_bid >= order.price + 0.02 - 1e-6` -> `drift`
 - Cooldowns: `2.0s` post-cancel blind lock, `3.0s` post-cancel cooldown, `4.0s` post-fill cooldown, `180ms` entry throttle.
 - Live Risk Cage (Scheme C default):
@@ -43,12 +44,12 @@ ALLOWED_TFS: frozenset[str] = frozenset({"15m"})
 
 MIN_PRICE = 0.50
 MAX_PRICE = 0.95
-MIN_EDGE_C = 3.0            # 纯买一（仅 REQUIRE_TOP_IMPROVE=False 时回退）开单优势门槛（去假漂移后校准）
+MIN_EDGE_C = 1.0            # 1¢ 窄盘口纯买一（REQUIRE_TOP_IMPROVE=False）贴公允价做市底线
 IMPROVE_MIN_SPREAD = 0.02   # 仅盘口价差 >= 2¢ 时允许温和垫 +1¢ 抢买一队首
 IMPROVE_STEP_PX = 0.01      # 最多垫 +1¢，且严格 <= ask1 - 1¢ (100% Post-Only)
-IMPROVE_MIN_EDGE_C = 2.0    # 垫 +1¢ 抢买一后的最低优势底线（无偏公允价校准）
+IMPROVE_MIN_EDGE_C = 0.5    # 宽盘口垫 +1¢ 抢买一后的贴公允价底线（无偏公允价校准）
 MAX_EDGE_C = 8.0            # 离谱分歧保护：模型高出挂单价 >8¢ 拒单，防突发消息/基差异常
-REQUIRE_TOP_IMPROVE = True  # 默认 True: 只抢宽盘口 +1¢ 队首，可在 .env 配 REQUIRE_TOP_IMPROVE=false 一键回退
+REQUIRE_TOP_IMPROVE = False  # 默认 False: 放开 1¢ 窄盘口每局正常参与；可在 .env 或控制台一键切 True 只做宽盘口
 ENTRY_MIN_BOOK_OBI = -0.15  # Predict.fun 本盘口前三档 OBI 底线（卖压压顶不伸手接）
 MIN_SPREAD = 0.005
 MAX_SPREAD = 0.15
@@ -58,9 +59,9 @@ ENTRY_XEX_MIN_BPS = -1.0
 MAX_BOOK_AGE_MS = 15_000
 MAX_SPOT_AGE_MS = 5_000
 
-V5_MIN_LEFT_S_15M = 300.0
+V5_MIN_LEFT_S_15M = 120.0
 V5_MAX_SIGMA_HAR = 1.50
-V5_MAX_IV_RATIO = 1.35
+V5_MAX_IV_RATIO = 1.60  # 无打折 deribit_iv / sigma_har 熔断线：放行正常亚洲盘(1.2~1.45)，严拦大事件暴涨
 V5_MAX_L1_PULL = 0.25
 
 TTL_MS = 15_000
@@ -76,7 +77,7 @@ CANCEL_PERP_FAST_LEAD_BPS = -0.5
 CANCEL_MOM3_BPS = -2.0
 CANCEL_SPOT_DROP_BPS = -1.2     # 挂单后现货回撤 >=1.2bp 立刻急撤，根治冲高回落 mom3 致盲
 CANCEL_DP_C = -1.2
-CANCEL_EDGE_C = 0.8
+CANCEL_EDGE_C = 0.0             # 公允价跌破挂单价(买贵了)即撤，匹配贴公允价做市门槛
 CANCEL_DRIFT_PX = 0.02
 
 ENTRY_THROTTLE_MS = 180
@@ -306,7 +307,7 @@ def check_v5e_physics_shield(ctx: MarketContext, side_sign: int, left_s: float) 
     l1_ok = l1_pull is not None and math.isfinite(l1_pull) and (0.0 <= l1_pull <= V5_MAX_L1_PULL)
 
     if not left_ok:
-        reason = f"尾盘禁开(left={left_s:.0f}s<300s)" if tf_l in ALLOWED_TFS else f"非15m禁用({ctx.tf})"
+        reason = f"尾盘禁开(left={left_s:.0f}s<{V5_MIN_LEFT_S_15M:.0f}s)" if tf_l in ALLOWED_TFS else f"非15m禁用({ctx.tf})"
     elif not vol_ok:
         reason = f"高波熔断(σ={ctx.sigma_har:.2f}>{V5_MAX_SIGMA_HAR:.2f})"
     elif not iv_ok:
@@ -575,7 +576,7 @@ def evaluate_v5e_entry(
                 continue
         edge_c = (p_side - px) * 100.0
         if edge_c < req_edge:
-            reject_notes.append(f"{'UP' if s>0 else 'DN'} edge={edge_c:+.1f}¢<{req_edge:.0f}¢")
+            reject_notes.append(f"{'UP' if s>0 else 'DN'} edge={edge_c:+.1f}¢<{req_edge:.1f}¢")
             continue
         if edge_c > MAX_EDGE_C:
             reject_notes.append(f"{'UP' if s>0 else 'DN'} 离谱分歧拒单(edge={edge_c:+.1f}¢>{MAX_EDGE_C:.0f}¢)")
