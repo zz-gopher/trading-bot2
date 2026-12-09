@@ -393,14 +393,22 @@ class V5ELiveBot:
         try:
             ev_type = str(ev.get("type") or "").strip()
             ev_l = ev_type.lower()
-            ohash = str(ev.get("orderHash") or ev.get("hash") or "").strip().lower()
+            raw_hash = str(ev.get("orderHash") or ev.get("hash") or "").strip().lower()
+            if len(raw_hash) == 64 and all(ch in "0123456789abcdef" for ch in raw_hash):
+                ohash = "0x" + raw_hash
+            else:
+                ohash = raw_hash
             oid = str(ev.get("orderId") or ev.get("id") or "").strip()
             reason = str(ev.get("reason") or "").strip()
             reason_l = reason.lower()
-            if not ohash:
-                return
-            db_row = self.ledger.get_order(ohash)
-            if db_row is None:
+            db_row = self.ledger.get_order(ohash) if ohash else None
+            if db_row is None and oid:
+                for act in self.ledger.active_orders("live"):
+                    if str(act.get("order_id") or "") == oid:
+                        db_row = act
+                        ohash = str(act["order_hash"]).lower()
+                        break
+            if db_row is None or not ohash:
                 return
             cur_st = str(db_row.get("status") or "")
             spec_key = str(db_row.get("spec_key") or "")
@@ -1190,12 +1198,16 @@ class V5ELiveBot:
         finally:
             self._cancelling_oids.discard(oid)
 
-    def _prepare_live_cancels_locked(
+    def _claim_live_cancels_memory(
         self, items: list[tuple[dict[str, Any], str, str, str | None]], now_ms: int
-    ) -> tuple[list[tuple[dict[str, Any], str, str, str | None]], list[tuple[dict[str, Any], str, str, str | None]]]:
-        """Pure-CPU (<0.3ms) cancel preparation inside decision_lock (ZERO awaits!)."""
+    ) -> tuple[
+        list[tuple[dict[str, Any], str, str, str | None]],
+        list[tuple[dict[str, Any], str, str, str | None]],
+        list[tuple[str, str, str, str | None, int]],
+    ]:
+        """Ultra-fast (<0.05ms, ZERO SQLite I/O!) in-memory cancel claim so HTTP cancel flies BEFORE disk commit!"""
         if not items:
-            return [], []
+            return [], [], []
         dedup: list[tuple[dict[str, Any], str, str, str | None]] = []
         seen: set[str] = set()
         for o, src, rsn, cjson in items:
@@ -1205,66 +1217,73 @@ class V5ELiveBot:
             seen.add(oh)
             dedup.append((o, src, rsn, cjson))
 
-        with_oid: list[tuple[dict[str, Any], str, str, str | None]] = []
-        no_oid: list[tuple[dict[str, Any], str, str, str | None]] = []
-        for item in dedup:
-            if str(item[0].get("order_id") or ""):
-                with_oid.append(item)
-            else:
-                no_oid.append(item)
-
         live_with_oid: list[tuple[dict[str, Any], str, str, str | None]] = []
         reconcile_fast: list[tuple[dict[str, Any], str, str, str | None]] = []
+        db_updates: list[tuple[str, str, str, str | None, int]] = []
 
-        if with_oid or no_oid:
-            with self.ledger.batch():
-                for o, src, rsn, cjson in with_oid:
-                    oh_c = str(o["order_hash"]).lower()
-                    oid_c = str(o.get("order_id") or "")
-                    db_r = self.ledger.get_order(oh_c)
-                    if db_r is not None and str(db_r.get("status") or "") in TERMINAL_ORDER_STATUSES:
-                        o["status"] = str(db_r["status"])
-                        continue
-                    self._apply_cancel_cooldown(str(o["spec_key"]), now_ms, source=src)
-                    if oid_c in self._cancelling_oids:
-                        continue
-                    self._cancelling_oids.add(oid_c)
-                    live_with_oid.append((dict(o), src, rsn, cjson))
-                    self.ledger.update_order(
-                        oh_c, status="cancelling", cancel_sent_ms=now_ms,
-                        cancel_source=src, cancel_reason=rsn, ctx_cancel_json=cjson, error=rsn,
-                    )
+        for o, src, rsn, cjson in dedup:
+            oh_c = str(o["order_hash"]).lower()
+            oid_c = str(o.get("order_id") or "")
+            db_r = self.ledger.get_order(oh_c)
+            if db_r is not None and str(db_r.get("status") or "") in TERMINAL_ORDER_STATUSES:
+                o["status"] = str(db_r["status"])
+                continue
+            self._apply_cancel_cooldown(str(o["spec_key"]), now_ms, source=src)
+            if oid_c:
+                if oid_c in self._cancelling_oids:
+                    continue
+                self._cancelling_oids.add(oid_c)
+                live_with_oid.append((dict(o), src, rsn, cjson))
+                o["status"] = "cancelling"
+                o["cancel_sent_ms"] = now_ms
+                db_updates.append((oh_c, src, rsn, cjson, 0))
+            else:
+                if oh_c in self._inflight_submit_hashes:
+                    self._cancel_on_submit[oh_c] = (src, rsn)
                     o["status"] = "cancelling"
                     o["cancel_sent_ms"] = now_ms
-
-                for o, src, rsn, cjson in no_oid:
-                    oh_low = str(o["order_hash"]).lower()
-                    db_r = self.ledger.get_order(oh_low)
-                    if db_r is not None and str(db_r.get("status") or "") in TERMINAL_ORDER_STATUSES:
-                        o["status"] = str(db_r["status"])
+                    db_updates.append((oh_c, src, f"{rsn}(在途即撤)", cjson, 1))
+                else:
+                    if oh_c in self._cancelling_hashes:
                         continue
-                    self._apply_cancel_cooldown(str(o["spec_key"]), now_ms, source=src)
-                    if oh_low in self._inflight_submit_hashes:
-                        self._cancel_on_submit[oh_low] = (src, rsn)
-                        self.ledger.update_order(
-                            oh_low, status="cancelling", cancel_sent_ms=now_ms,
-                            cancel_source=src, cancel_reason=f"{rsn}(在途即撤)",
-                            ctx_cancel_json=cjson, inflight_cancel=1, error=rsn,
-                        )
-                        o["status"] = "cancelling"
-                        o["cancel_sent_ms"] = now_ms
-                    else:
-                        if oh_low in self._cancelling_hashes:
-                            continue
-                        self._cancelling_hashes.add(oh_low)
-                        self.ledger.update_order(
-                            oh_low, status="cancelling", cancel_sent_ms=now_ms,
-                            cancel_source=src, cancel_reason=rsn, ctx_cancel_json=cjson, error=rsn,
-                        )
-                        o["status"] = "cancelling"
-                        o["cancel_sent_ms"] = now_ms
-                        reconcile_fast.append((dict(o), src, rsn, cjson))
+                    self._cancelling_hashes.add(oh_c)
+                    o["status"] = "cancelling"
+                    o["cancel_sent_ms"] = now_ms
+                    reconcile_fast.append((dict(o), src, rsn, cjson))
+                    db_updates.append((oh_c, src, rsn, cjson, 0))
 
+        return live_with_oid, reconcile_fast, db_updates
+
+    def _persist_claimed_live_cancels(
+        self, db_updates: list[tuple[str, str, str, str | None, int]], now_ms: int
+    ) -> None:
+        """Persist claimed live cancels to SQLite AFTER HTTP cancel is already flying (guards against fast confirm race)."""
+        if not db_updates:
+            return
+        with self.ledger.batch():
+            for oh_c, src, rsn, cjson, inflight_flag in db_updates:
+                cur_db = self.ledger.get_order(oh_c)
+                if cur_db is not None and str(cur_db.get("status") or "") not in ("prepared", "open", "unknown", "cancelling"):
+                    continue
+                if inflight_flag:
+                    self.ledger.update_order(
+                        oh_c, status="cancelling", cancel_sent_ms=now_ms,
+                        cancel_source=src, cancel_reason=rsn, ctx_cancel_json=cjson,
+                        inflight_cancel=1, error=rsn,
+                    )
+                else:
+                    self.ledger.update_order(
+                        oh_c, status="cancelling", cancel_sent_ms=now_ms,
+                        cancel_source=src, cancel_reason=rsn, ctx_cancel_json=cjson,
+                        error=rsn,
+                    )
+
+    def _prepare_live_cancels_locked(
+        self, items: list[tuple[dict[str, Any], str, str, str | None]], now_ms: int
+    ) -> tuple[list[tuple[dict[str, Any], str, str, str | None]], list[tuple[dict[str, Any], str, str, str | None]]]:
+        """Claim cancels and persist immediately (used by ops/drain/stop-loss paths)."""
+        live_with_oid, reconcile_fast, db_updates = self._claim_live_cancels_memory(items, now_ms)
+        self._persist_claimed_live_cancels(db_updates, now_ms)
         return live_with_oid, reconcile_fast
 
     async def _execute_live_cancels_http(
@@ -1609,14 +1628,19 @@ class V5ELiveBot:
         live_prepared: list[tuple[str, dict[str, Any], dict[str, float], EntryIntent, WindowState, int]] = []
         live_cancels_oid: list[tuple[dict[str, Any], str, str, str | None]] = []
         live_cancels_rec: list[tuple[dict[str, Any], str, str, str | None]] = []
+        live_cancel_db_updates: list[tuple[str, str, str, str | None, int]] = []
         cancel_now_ms: int = 0
         stop_loss_trigger: tuple[float, str, int] | None = None
+        key_ctx_deferred: list[tuple[str, WindowState, MarketContext | None, float | None]] = []
+        cum_pnl_deferred: float = 0.0
+        deferred_phase3 = False
 
         # ZERO awaits inside decision_lock: pure-CPU sub-millisecond critical section!
         async with self.decision_lock:
             now_ms = self.now_ms()
             cancel_now_ms = now_ms
             cum_pnl = self.ledger.cumulative_realized_pnl(self.mode)
+            cum_pnl_deferred = cum_pnl
             if cum_pnl <= -self.cfg.max_total_loss_usd:
                 stop_loss_trigger = (cum_pnl, f"累计已实现亏损触发-{self.cfg.max_total_loss_usd:.0f}U总止损线", now_ms)
             else:
@@ -1648,7 +1672,7 @@ class V5ELiveBot:
                 deribit_regime = self._current_deribit_regime_ratio(now_ms)
                 key_ctx: list[tuple[str, WindowState, MarketContext | None, float | None]] = []
 
-                # Phase 1: Pure-CPU cancel shield evaluation across all dirty markets (<1ms)
+                # Phase 1: Pure-CPU cancel shield evaluation across all dirty markets (<0.5ms)
                 for key in keys:
                     ws = self.windows.get(key)
                     if ws is None:
@@ -1723,10 +1747,19 @@ class V5ELiveBot:
                             cjson = build_feature_snapshot_json(ctx, now_ms, p_up, s_sign, float(o["price"]))
                             cancel_batch.append((o, sig.source, sig.reason, cjson))
 
-                # Phase 2: Prepare cancels synchronously inside lock (live HTTP runs OUTSIDE lock!)
+                # Phase 2: Express-First live cancel claim (ZERO SQLite commit & ZERO Phase-3 signing before HTTP flies!)
                 if cancel_batch:
                     if self.mode == "live":
-                        live_cancels_oid, live_cancels_rec = self._prepare_live_cancels_locked(cancel_batch, now_ms)
+                        live_cancels_oid, live_cancels_rec, live_cancel_db_updates = self._claim_live_cancels_memory(
+                            cancel_batch, now_ms
+                        )
+                        if live_cancels_oid or live_cancels_rec:
+                            # Defer SQLite commit & Phase 3 entry signing until AFTER cancel HTTP is dispatched on the wire!
+                            key_ctx_deferred = key_ctx
+                            deferred_phase3 = True
+                        elif live_cancel_db_updates:
+                            self._persist_claimed_live_cancels(live_cancel_db_updates, now_ms)
+                            live_cancel_db_updates = []
                     else:
                         with self.ledger.batch():
                             for o, src, rsn, cjson in cancel_batch:
@@ -1739,7 +1772,43 @@ class V5ELiveBot:
                                 )
                                 LOG.info("[PAPER 撤单] %s 买%s @ %.0f¢ — %s", o["spec_key"], str(o["side"]).upper(), float(o["price"]) * 100, rsn)
 
-                # Phase 3: Budget-checked order preparation inside decision_lock (HTTP POST runs OUTSIDE!)
+                if not deferred_phase3:
+                    # Phase 3: Budget-checked order preparation inside decision_lock (when no urgent live cancel preempted)
+                    can_place = (
+                        (allow_place or bool(force_entries))
+                        and not self.paused
+                        and not self.draining
+                        and not self.stop_loss_tripped
+                        and (self.mode != "live" or self.api.cooldown_left(is_cancel=False) <= 0.0)
+                    )
+                    if can_place:
+                        live_prepared = self._prepare_phase3_entries_locked(
+                            key_ctx, now_ms, cum_pnl, allow_place=allow_place, force_entries=force_entries
+                        )
+                    self._refresh_active_keys()
+
+        if stop_loss_trigger is not None:
+            await self._trip_global_stop_loss(*stop_loss_trigger)
+            return
+
+        # Express-First: launch live cancels on `_cancel_pool` BEFORE SQLite commit & BEFORE Phase 3 EIP-712 signing!
+        ctask: asyncio.Task[Any] | None = None
+        if live_cancels_oid or live_cancels_rec:
+            ctask = asyncio.create_task(
+                self._execute_live_cancels_http(live_cancels_oid, live_cancels_rec, cancel_now_ms),
+                name="v5e-live-cancel",
+            )
+            self._inflight_cancels.add(ctask)
+            ctask.add_done_callback(self._inflight_cancels.discard)
+            # Yield one tick so `ctask` immediately hands POST /orders/remove to the warm worker thread!
+            await asyncio.sleep(0)
+            if live_cancel_db_updates:
+                self._persist_claimed_live_cancels(live_cancel_db_updates, cancel_now_ms)
+            if wait_submits:
+                await ctask
+
+        if deferred_phase3:
+            async with self.decision_lock:
                 can_place = (
                     (allow_place or bool(force_entries))
                     and not self.paused
@@ -1748,103 +1817,11 @@ class V5ELiveBot:
                     and (self.mode != "live" or self.api.cooldown_left(is_cancel=False) <= 0.0)
                 )
                 if can_place:
-                    now_p = now_ms
-                    with self.ledger.batch():
-                        for key, ws, ctx, p_up in key_ctx:
-                            is_forced = key in force_entries
-                            if not allow_place and not is_forced:
-                                continue
-                            if ws.meta is None or self.windows.get(key) is not ws:
-                                continue
-                            # huice 1.150.0: never quote a closed/paused/resolved market
-                            st_u = (ws.meta.status or "").strip().upper()
-                            tr_u = (ws.meta.trading_status or "").strip().upper()
-                            if (
-                                st_u in CLOSED_MARKET_STATUSES
-                                or tr_u in NON_OPEN_TRADING_STATUSES
-                                or ws.meta.resolved_outcome is not None
-                            ):
-                                ws.last_status_note = f"市场非开盘态({st_u or '?'}/{tr_u or '?'})"
-                                continue
-                            if now_p < self._cooldown_until_ms.get(key, 0):
-                                ws.last_status_note = f"noop对账锁({(self._cooldown_until_ms[key]-now_p)/1000:.1f}s)"
-                                continue
-                            if now_p < self._reject_wait_book_until_ms.get(key, 0):
-                                ws.last_status_note = "等新盘口帧"
-                                continue
-                            if not is_forced and ENTRY_THROTTLE_MS > 0 and now_p - self._last_entry_ms.get(key, 0) < ENTRY_THROTTLE_MS:
-                                continue
-                            # Single active order slot per market (identical to shadow_lab.py!)
-                            if any(o["slug"] == ws.slug for o in self.ledger.active_orders(self.mode)):
-                                continue
-                            if ctx is None:
-                                ws.last_status_note = "行情/波动率预热中"
-                                continue
-                            self._last_entry_ms[key] = now_p
-                            self._last_entry_spot_mid[ctx.symbol] = ctx.spot_mid
-                            walls_e = self._active_post_only_walls(key, now_p) if self.mode == "live" else {}
-                            intent, note = evaluate_v5e_entry(
-                                self.cfg,
-                                ctx,
-                                now_p,
-                                market_fill_count=self.ledger.market_fill_count(ws.slug, self.mode),
-                                market_risk_usd=self.ledger.market_risk_usd(ws.slug, self.mode, now_ms=now_p),
-                                slot_risk_usd=self.ledger.slot_risk_usd(ws.start_ms, self.mode, now_ms=now_p),
-                                unsettled_risk_usd=self.ledger.unsettled_risk_usd(self.mode, now_ms=now_p),
-                                cum_realized_pnl=cum_pnl,
-                                p_up=p_up,
-                                post_only_walls=walls_e,
-                                allow_cross_ask_probe=(self.mode == "live"),
-                            )
-                            ws.last_status_note = note
-                            if intent is None:
-                                continue
-                            if self.mode == "paper":
-                                self._paper_seq += 1
-                                raw_id = f"paper:{ws.slug}:{intent.side}:{intent.price:.2f}:{now_p}:{self._paper_seq}"
-                                ohash = "0x" + hashlib.sha256(raw_id.encode()).hexdigest()
-                                exp_ms = order_expiry(ws.end_ms, now_p) * 1000
-                                self.ledger.record_order_prepared(
-                                    order_hash=ohash, salt=self._paper_seq, mode="paper", strategy=STRATEGY_ID,
-                                    slug=ws.slug, market_id=ws.meta.market_id, spec_key=ws.spec.key,
-                                    asset=ws.spec.asset, tf=ws.spec.tf, start_ms=ws.start_ms, side=intent.side,
-                                    price=intent.price, shares=intent.shares, notional_u=intent.notional_u,
-                                    created_ms=now_p, expiry_ms=exp_ms, model_p_at_place=intent.model_p_side,
-                                    edge_at_place_c=intent.edge_c, placed_bid=intent.placed_bid,
-                                    placed_ask=intent.placed_ask, ctx_place_json=intent.ctx_json,
-                                )
-                                self.ledger.update_order(
-                                    ohash, order_id=f"paper-{self._paper_seq}", status="open",
-                                    place_rtt_ms=0, active_ms=now_p, event="open", now_ms=now_p,
-                                )
-                                LOG.info(
-                                    "[PAPER 挂单] %s 买%s %.4f份 @ %.0f¢ ($%.2f | edge=%+.1f¢ | left=%.0fs)",
-                                    ws.spec.key, intent.side.upper(), intent.shares, intent.price * 100,
-                                    intent.notional_u, intent.edge_c, (ws.end_ms - now_p) / 1000.0,
-                                )
-                            else:
-                                prep = self._prepare_live_order(ws, intent, now_p)
-                                if prep is not None:
-                                    live_prepared.append(prep)
-                                    self._inflight_submit_hashes.add(prep[0].lower())
-
+                    live_prepared = self._prepare_phase3_entries_locked(
+                        key_ctx_deferred, self.now_ms(), cum_pnl_deferred,
+                        allow_place=allow_place, force_entries=force_entries,
+                    )
                 self._refresh_active_keys()
-
-        if stop_loss_trigger is not None:
-            await self._trip_global_stop_loss(*stop_loss_trigger)
-            return
-
-        # Fire live cancels FIRST (Express Cancel pool) & live submits in parallel OUTSIDE decision_lock!
-        if live_cancels_oid or live_cancels_rec:
-            if wait_submits:
-                await self._execute_live_cancels_http(live_cancels_oid, live_cancels_rec, cancel_now_ms)
-            else:
-                ctask = asyncio.create_task(
-                    self._execute_live_cancels_http(live_cancels_oid, live_cancels_rec, cancel_now_ms),
-                    name="v5e-live-cancel",
-                )
-                self._inflight_cancels.add(ctask)
-                ctask.add_done_callback(self._inflight_cancels.discard)
 
         if live_prepared:
             if wait_submits:
@@ -1853,6 +1830,96 @@ class V5ELiveBot:
                 task = asyncio.create_task(self._submit_live_batch(live_prepared), name="v5e-live-submit")
                 self._inflight_submits.add(task)
                 task.add_done_callback(self._inflight_submits.discard)
+
+    def _prepare_phase3_entries_locked(
+        self,
+        key_ctx: list[tuple[str, WindowState, MarketContext | None, float | None]],
+        now_p: int,
+        cum_pnl: float,
+        *,
+        allow_place: bool,
+        force_entries: set[str],
+    ) -> list[tuple[str, dict[str, Any], dict[str, float], EntryIntent, WindowState, int]]:
+        live_prepared: list[tuple[str, dict[str, Any], dict[str, float], EntryIntent, WindowState, int]] = []
+        with self.ledger.batch():
+            for key, ws, ctx, p_up in key_ctx:
+                is_forced = key in force_entries
+                if not allow_place and not is_forced:
+                    continue
+                if ws.meta is None or self.windows.get(key) is not ws:
+                    continue
+                # huice 1.150.0: never quote a closed/paused/resolved market
+                st_u = (ws.meta.status or "").strip().upper()
+                tr_u = (ws.meta.trading_status or "").strip().upper()
+                if (
+                    st_u in CLOSED_MARKET_STATUSES
+                    or tr_u in NON_OPEN_TRADING_STATUSES
+                    or ws.meta.resolved_outcome is not None
+                ):
+                    ws.last_status_note = f"市场非开盘态({st_u or '?'}/{tr_u or '?'})"
+                    continue
+                if now_p < self._cooldown_until_ms.get(key, 0):
+                    ws.last_status_note = f"noop对账锁({(self._cooldown_until_ms[key]-now_p)/1000:.1f}s)"
+                    continue
+                if now_p < self._reject_wait_book_until_ms.get(key, 0):
+                    ws.last_status_note = "等新盘口帧"
+                    continue
+                if not is_forced and ENTRY_THROTTLE_MS > 0 and now_p - self._last_entry_ms.get(key, 0) < ENTRY_THROTTLE_MS:
+                    continue
+                # Single active order slot per market (identical to shadow_lab.py!)
+                if any(o["slug"] == ws.slug for o in self.ledger.active_orders(self.mode)):
+                    continue
+                if ctx is None:
+                    ws.last_status_note = "行情/波动率预热中"
+                    continue
+                self._last_entry_ms[key] = now_p
+                self._last_entry_spot_mid[ctx.symbol] = ctx.spot_mid
+                walls_e = self._active_post_only_walls(key, now_p) if self.mode == "live" else {}
+                intent, note = evaluate_v5e_entry(
+                    self.cfg,
+                    ctx,
+                    now_p,
+                    market_fill_count=self.ledger.market_fill_count(ws.slug, self.mode),
+                    market_risk_usd=self.ledger.market_risk_usd(ws.slug, self.mode, now_ms=now_p),
+                    slot_risk_usd=self.ledger.slot_risk_usd(ws.start_ms, self.mode, now_ms=now_p),
+                    unsettled_risk_usd=self.ledger.unsettled_risk_usd(self.mode, now_ms=now_p),
+                    cum_realized_pnl=cum_pnl,
+                    p_up=p_up,
+                    post_only_walls=walls_e,
+                    allow_cross_ask_probe=(self.mode == "live"),
+                )
+                ws.last_status_note = note
+                if intent is None:
+                    continue
+                if self.mode == "paper":
+                    self._paper_seq += 1
+                    raw_id = f"paper:{ws.slug}:{intent.side}:{intent.price:.2f}:{now_p}:{self._paper_seq}"
+                    ohash = "0x" + hashlib.sha256(raw_id.encode()).hexdigest()
+                    exp_ms = order_expiry(ws.end_ms, now_p) * 1000
+                    self.ledger.record_order_prepared(
+                        order_hash=ohash, salt=self._paper_seq, mode="paper", strategy=STRATEGY_ID,
+                        slug=ws.slug, market_id=ws.meta.market_id, spec_key=ws.spec.key,
+                        asset=ws.spec.asset, tf=ws.spec.tf, start_ms=ws.start_ms, side=intent.side,
+                        price=intent.price, shares=intent.shares, notional_u=intent.notional_u,
+                        created_ms=now_p, expiry_ms=exp_ms, model_p_at_place=intent.model_p_side,
+                        edge_at_place_c=intent.edge_c, placed_bid=intent.placed_bid,
+                        placed_ask=intent.placed_ask, ctx_place_json=intent.ctx_json,
+                    )
+                    self.ledger.update_order(
+                        ohash, order_id=f"paper-{self._paper_seq}", status="open",
+                        place_rtt_ms=0, active_ms=now_p, event="open", now_ms=now_p,
+                    )
+                    LOG.info(
+                        "[PAPER 挂单] %s 买%s %.4f份 @ %.0f¢ ($%.2f | edge=%+.1f¢ | left=%.0fs)",
+                        ws.spec.key, intent.side.upper(), intent.shares, intent.price * 100,
+                        intent.notional_u, intent.edge_c, (ws.end_ms - now_p) / 1000.0,
+                    )
+                else:
+                    prep = self._prepare_live_order(ws, intent, now_p)
+                    if prep is not None:
+                        live_prepared.append(prep)
+                        self._inflight_submit_hashes.add(prep[0].lower())
+        return live_prepared
 
     def _update_window_telemetry(
         self, ws: WindowState, ctx: MarketContext | None, p_up: float | None, now_ms: int

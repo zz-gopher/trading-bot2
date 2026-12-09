@@ -3116,6 +3116,71 @@ class TestAuditRegressionGuards(unittest.TestCase):
                     self.assertTrue(res_b2["ok"])
                     self.assertTrue(bot.cfg.allow_bid2_preposition)
                     self.assertTrue(bot.get_console_snapshot()["allow_bid2_preposition"])
+
+                    # 5) Wallet WS fallback matching: 64-hex orderHash WITHOUT "0x" prefix + orderId-only fallback!
+                    oh_no0x = "0x" + "c" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_no0x, salt=92, mode="live", strategy=STRATEGY_ID, slug=slug,
+                        market_id="m-w", spec_key="BTC-15M", asset="BTC", tf="15m", start_ms=st_ms,
+                        side="up", price=0.61, shares=2.5, notional_u=1.525, created_ms=t0 + 40,
+                        expiry_ms=en_ms + 60_000, model_p_at_place=0.63, edge_at_place_c=2.0,
+                        placed_bid=0.60, placed_ask=0.61, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh_no0x, order_id="oid-no0x", status="open", now_ms=t0 + 40)
+                    bot._on_wallet_event(
+                        {"type": "orderNotAccepted", "orderHash": "c" * 64, "orderId": "oid-no0x", "reason": "rejectedPostOnly"},
+                        t0 + 45,
+                    )
+                    r_no0x = bot.ledger.get_order(oh_no0x)
+                    assert r_no0x is not None
+                    self.assertEqual(r_no0x["status"], "rejected")
+
+                    oh_idonly = "0x" + "d" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_idonly, salt=93, mode="live", strategy=STRATEGY_ID, slug=slug,
+                        market_id="m-w", spec_key="BTC-15M", asset="BTC", tf="15m", start_ms=st_ms,
+                        side="up", price=0.61, shares=2.5, notional_u=1.525, created_ms=t0 + 50,
+                        expiry_ms=en_ms + 60_000, model_p_at_place=0.63, edge_at_place_c=2.0,
+                        placed_bid=0.60, placed_ask=0.61, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh_idonly, order_id="oid-idonly", status="open", now_ms=t0 + 50)
+                    bot._on_wallet_event(
+                        {"type": "orderNotAccepted", "orderId": "oid-idonly", "reason": "rejectedPostOnly"},
+                        t0 + 55,
+                    )
+                    r_ido = bot.ledger.get_order(oh_idonly)
+                    assert r_ido is not None
+                    self.assertEqual(r_ido["status"], "rejected")
+
+                    # 6) Express-first live cancel: remove_orders MUST start BEFORE SQLite `cancelling` persist & Phase 3!
+                    oh_exp = "0x" + "e" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_exp, salt=94, mode="live", strategy=STRATEGY_ID, slug=slug,
+                        market_id="m-w", spec_key="BTC-15M", asset="BTC", tf="15m", start_ms=st_ms,
+                        side="up", price=0.60, shares=2.5, notional_u=1.50, created_ms=t0 - 20_000,
+                        expiry_ms=en_ms + 60_000, model_p_at_place=0.63, edge_at_place_c=3.0,
+                        placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh_exp, order_id="oid-exp", status="open", now_ms=t0 - 19_000)
+                    events_order: list[str] = []
+                    orig_persist = bot._persist_claimed_live_cancels
+
+                    def _spy_persist(updates: Any, ts: int) -> None:
+                        events_order.append("persist_db")
+                        orig_persist(updates, ts)
+
+                    async def _spy_remove_fast(ids: list[str]) -> dict[str, list[str]]:
+                        events_order.append("remove_http")
+                        return {"removed": list(ids), "noop": []}
+
+                    bot._persist_claimed_live_cancels = _spy_persist  # type: ignore[method-assign]
+                    bot.api.remove_orders = _spy_remove_fast  # type: ignore[method-assign]
+                    await bot.step_keys(["BTC-15M"], allow_place=False, wait_submits=True)
+                    self.assertEqual(events_order, ["remove_http", "persist_db"])
+                    # Even though remove_orders finished BEFORE persist_db, terminal status MUST NOT revert to `cancelling`!
+                    r_exp = bot.ledger.get_order(oh_exp)
+                    assert r_exp is not None
+                    self.assertEqual(r_exp["status"], "cancelled_pending_check")
                 finally:
                     bot.close()
 

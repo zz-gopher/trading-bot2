@@ -477,6 +477,7 @@ class PredictOrderbookWS:
             sync_task = asyncio.create_task(_sync_loop())
             read_task = asyncio.create_task(_read_loop())
             stop_task = asyncio.create_task(stopping.wait())
+            graceful_roll = False
             try:
                 done, pending = await asyncio.wait(
                     {sync_task, read_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
@@ -486,6 +487,9 @@ class PredictOrderbookWS:
                 await asyncio.gather(*pending, return_exceptions=True)
                 for t in done:
                     if t is not stop_task and not t.cancelled() and t.exception():
+                        exc_s = str(t.exception()).lower()
+                        if "1001" in exc_s or "going away" in exc_s or "draining" in exc_s:
+                            graceful_roll = True
                         LOG.warning("Predict WS 断开: %s", t.exception())
             finally:
                 for t in (sync_task, read_task, stop_task, *list(hb_tasks)):
@@ -496,10 +500,16 @@ class PredictOrderbookWS:
                 self.connected = False
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(ws.close(), 1.5)
-            backoff = 2.0 if time.monotonic() - started >= 60 else min(backoff * 2, 30.0)
+            up_s = time.monotonic() - started
+            if graceful_roll or up_s >= 60.0:
+                wait_now = 0.2
+                backoff = 2.0
+            else:
+                wait_now = backoff
+                backoff = min(backoff * 2, 30.0)
             if not stopping.is_set():
                 with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(stopping.wait(), backoff)
+                    await asyncio.wait_for(stopping.wait(), wait_now)
 
 
 @dataclass(frozen=True)
