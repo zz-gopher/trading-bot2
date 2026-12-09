@@ -456,7 +456,12 @@ class V5ELiveBot:
                     self.express_event.set()
                 return
 
-            if ev_l in ("ordertransactionsubmitted", "ordertransactionsuccess", "ordermarketmatchplan"):
+            if ev_l in (
+                "ordertransactionsubmitted",
+                "ordertransactionsuccess",
+                "ordertransactionfailed",
+                "ordermarketmatchplan",
+            ):
                 if cur_st not in ("filled", "final", "not_found", "rejected"):
                     self._schedule_ws_reconcile(dict(db_row), now_ms)
                 return

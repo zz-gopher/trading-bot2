@@ -451,6 +451,10 @@ class PredictOrderbookWS:
                         t_hb = asyncio.create_task(_send_hb(json.dumps({"method": "heartbeat", "data": msg.get("data")})))
                         hb_tasks.add(t_hb)
                         t_hb.add_done_callback(hb_tasks.discard)
+                    elif topic == "system":
+                        data = msg.get("data")
+                        if isinstance(data, dict) and str(data.get("event") or "").lower() == "reconnect":
+                            raise RuntimeError(f"Predict WS 收到官方重连预告(going away): {data}")
                     elif topic.startswith(self.WALLET_TOPIC_PREFIX):
                         data = msg.get("data")
                         if isinstance(data, dict) and self.on_wallet_event is not None:
