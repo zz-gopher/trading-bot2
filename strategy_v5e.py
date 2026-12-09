@@ -44,12 +44,18 @@ ALLOWED_TFS: frozenset[str] = frozenset({"15m"})
 
 MIN_PRICE = 0.50
 MAX_PRICE = 0.95
-MIN_EDGE_C = 1.0            # 1¢ 窄盘口纯买一（REQUIRE_TOP_IMPROVE=False）贴公允价做市底线
-IMPROVE_MIN_SPREAD = 0.02   # 仅盘口价差 >= 2¢ 时允许温和垫 +1¢ 抢买一队首
-IMPROVE_STEP_PX = 0.01      # 最多垫 +1¢，且严格 <= ask1 - 1¢ (100% Post-Only)
-IMPROVE_MIN_EDGE_C = 0.5    # 宽盘口垫 +1¢ 抢买一后的贴公允价底线（无偏公允价校准）
-MAX_EDGE_C = 8.0            # 离谱分歧保护：模型高出挂单价 >8¢ 拒单，防突发消息/基差异常
-REQUIRE_TOP_IMPROVE = False  # 默认 False: 放开 1¢ 窄盘口每局正常参与；可在 .env 或控制台一键切 True 只做宽盘口
+MODEL_LED_MARGIN_C = 1.5        # 模型主导心理价安全垫：px_model = floor(model_p - 1.5¢)
+MAX_MODEL_BOOK_DIFF_C = 5.0     # 盘口防呆红线：model_p - book_mid > 5.0¢ 停手（防突发波动 HAR 滞后硬刚市场）
+ALLOW_BID2_PREPOSITION = False  # 可选买二(买一-1¢)提前占坑开关：默认关闭，支持 .env 与控制台热切换
+CHASE_TOP_HYST_C = 0.3          # 主动追新队首滞回缓冲：新价位至少保留 1.5+0.3=1.8¢ 余量，防边界乒乓
+CHASE_RUSH_BPS = 1.5            # 外部现货/永续/OKX 顺向急拉 >=1.5bp 时允许不等旧盘口撤旧追新抢跑
+CHASE_MIN_ORDER_AGE_MS = 150    # 新挂单至少存活 150ms 后才触发追新队首，防同帧自撤
+MIN_EDGE_C = MODEL_LED_MARGIN_C
+IMPROVE_MIN_SPREAD = 0.02       # 宽盘口参考价差阈值
+IMPROVE_STEP_PX = 0.01          # 防呆不冤大头上限：最多挂到 bid1 + 1¢（已是绝对队首）
+IMPROVE_MIN_EDGE_C = MODEL_LED_MARGIN_C
+MAX_EDGE_C = 8.0                # 兼容保留常量（核心防硬刚门禁已升级为 MAX_MODEL_BOOK_DIFF_C=5.0¢）
+REQUIRE_TOP_IMPROVE = False     # 默认 False；开启后强制要求挂单价必须严格高于当前买一(+1¢抢队首)
 ENTRY_MIN_BOOK_OBI = -0.15  # Predict.fun 本盘口前三档 OBI 底线（卖压压顶不伸手接）
 MIN_SPREAD = 0.005
 MAX_SPREAD = 0.15
@@ -85,7 +91,7 @@ ENTRY_THROTTLE_MS = 0           # 零人为发单延迟（320 RPS 高频配额�
 POST_CANCEL_BLIND_LOCK_MS = 2_000  # 仅用于 noop 未知成交撤单的兜底盲锁（即时对账确认后立刻解锁）
 POST_CANCEL_COOLDOWN_MS = 0     # 正常确认撤单零冷静期，由 6 道实时状态盾挡毒流
 NON_SHOCK_CANCEL_COOLDOWN_MS = 0
-NON_SHOCK_CANCEL_SOURCES: frozenset[str] = frozenset({"drift", "ttl"})
+NON_SHOCK_CANCEL_SOURCES: frozenset[str] = frozenset({"drift", "ttl", "chase_top"})
 POST_FILL_COOLDOWN_MS = 0       # 成交后零人为冷静期，由 6 道实时状态盾 + max_fills 风控笼把关
 POST_ONLY_REJECT_FALLBACK_MS = 100  # post_only 撞旧盘口帧被拒：下一条 Predict WS 盘口到达 0ms 解锁，兜底 100ms
 L1_PEAK_WINDOW_MS = 1_200
@@ -385,6 +391,8 @@ def evaluate_v5e_cancel(
     p_up: float | None,
     *,
     is_book_event: bool,
+    post_only_wall_px: float | None = None,
+    allow_cross_ask_probe: bool = True,
 ) -> CancelSignal | None:
     """Exact V5-E millisecond defensive cancel shields (line-for-line match to `shadow_lab.py` lines 800-849)."""
     side_str = str(order["side"])
@@ -477,6 +485,57 @@ def evaluate_v5e_cancel(
         if sb >= px + CANCEL_DRIFT_PX - 1e-6:
             return CancelSignal("drift", f"买单落后买一({px*100:.0f}¢<=买一{sb*100:.0f}¢-2¢)", False)
 
+    # Model-led active chase-top: step up +1c to grab fresh queue #1 when model rises & book opens
+    # (or external spot/perp/xex jumps), while strictly preventing self-outbidding when ALREADY queue #1 at BBO!
+    if (
+        ctx.book is not None
+        and p_side is not None
+        and (now_ms - created_ms) >= CHASE_MIN_ORDER_AGE_MS
+    ):
+        sb, sa, sm, l1d = side_book(ctx.book, s)
+        next_px = round(px + IMPROVE_STEP_PX, 4)
+        placed_bid_f = float(order.get("placed_bid") or 0.0)
+        order_sh = float(order.get("shares") or 0.0)
+        already_ahead_at_bbo = (
+            abs(sb - px) < 1e-4
+            and (
+                (placed_bid_f > 0.0 and px > placed_bid_f + 1e-4)
+                or (l1d <= order_sh + max(5.0, 2.0 * order_sh))
+            )
+        )
+        wall_blocks = (post_only_wall_px is not None) and (next_px >= post_only_wall_px - 1e-6)
+        book_mid_diff_c = (p_side - sm) * 100.0
+        if (
+            sb > 0.0
+            and sa > sb
+            and not already_ahead_at_bbo
+            and not wall_blocks
+            and next_px <= MAX_PRICE + 1e-9
+            and next_px <= sb + IMPROVE_STEP_PX + 1e-6
+            and book_mid_diff_c <= MAX_MODEL_BOOK_DIFF_C + 1e-9
+            and (p_side - next_px) * 100.0 >= (MODEL_LED_MARGIN_C + CHASE_TOP_HYST_C - 1e-9)
+        ):
+            book_opened = sa >= next_px + 0.01 - 1e-6
+            behind_bbo = sb >= next_px - 1e-6
+            rush_impulse = (
+                allow_cross_ask_probe
+                and next_px <= sa + 1e-6
+                and perp_s >= 0.0
+                and (mom3_s is None or mom3_s >= 0.0)
+                and (
+                    (mom3_s is not None and mom3_s >= CHASE_RUSH_BPS)
+                    or perp_s >= CHASE_RUSH_BPS
+                    or (xex_s is not None and xex_s >= CHASE_RUSH_BPS)
+                )
+            )
+            if book_opened or behind_bbo or rush_impulse:
+                why = "卖一让开" if book_opened else ("落后买一1¢" if behind_bbo else "外部急拉抢跑")
+                return CancelSignal(
+                    "chase_top",
+                    f"模型追新队首({why}:{px*100:.0f}¢→{next_px*100:.0f}¢ | p={p_side*100:.1f}%)",
+                    False,
+                )
+
     return None
 
 
@@ -491,6 +550,8 @@ def evaluate_v5e_entry(
     unsettled_risk_usd: float,
     cum_realized_pnl: float,
     p_up: float | None = None,
+    post_only_walls: dict[str, float] | None = None,
+    allow_cross_ask_probe: bool = True,
 ) -> tuple[EntryIntent | None, str]:
     """Evaluate exact V5-E entry + Risk Cage. Returns (EntryIntent or None, human_reason)."""
     tf_l = (ctx.tf or "").lower()
@@ -546,40 +607,48 @@ def evaluate_v5e_entry(
     reject_notes: list[str] = []
 
     req_top_improve = bool(getattr(cfg, "require_top_improve", REQUIRE_TOP_IMPROVE))
+    allow_bid2 = bool(getattr(cfg, "allow_bid2_preposition", ALLOW_BID2_PREPOSITION))
     for s, (sb, sa, sm, l1d) in side_books.items():
+        side_str = "up" if s > 0 else "down"
+        side_lbl = "UP" if s > 0 else "DN"
         p_side = p_up if s > 0 else (1.0 - p_up)
-        if req_top_improve:
-            # 严格仅挂 +1¢ 抢队首：禁用纯买一回退，彻底避开 1¢ 窄盘口巨鲸 FIFO 队尾毒流
-            if (sa - sb) < IMPROVE_MIN_SPREAD - 1e-6:
-                reject_notes.append(f"{'UP' if s>0 else 'DN'} 窄盘口不排队尾({(sa-sb)*100:.0f}¢)")
-                continue
-            px = round(sb + IMPROVE_STEP_PX, 4)
-            if px > sa - 0.01 + 1e-6 or not (MIN_PRICE <= px <= MAX_PRICE):
-                continue
-            req_edge = IMPROVE_MIN_EDGE_C
-        else:
-            # 回退模式（REQUIRE_TOP_IMPROVE=False）：
-            # - 1¢ 窄盘口：挂纯买一，要求 edge >= MIN_EDGE_C (3.0¢)
-            # - >= 2¢ 宽盘口：若垫 +1¢ 后仍满足 edge >= IMPROVE_MIN_EDGE_C (2.0¢) 且严格 <= ask1 - 1¢，则挂 bid1 + 1¢；否则回退纯买一
-            px = sb
-            req_edge = MIN_EDGE_C
-            if (sa - sb) >= IMPROVE_MIN_SPREAD - 1e-6:
-                px_imp = round(sb + IMPROVE_STEP_PX, 4)
-                if (
-                    px_imp <= sa - 0.01 + 1e-6
-                    and MIN_PRICE <= px_imp <= MAX_PRICE
-                    and (p_side - px_imp) * 100.0 >= IMPROVE_MIN_EDGE_C
-                ):
-                    px = px_imp
-                    req_edge = IMPROVE_MIN_EDGE_C
-            if not (MIN_PRICE <= px <= MAX_PRICE):
-                continue
-        edge_c = (p_side - px) * 100.0
-        if edge_c < req_edge:
-            reject_notes.append(f"{'UP' if s>0 else 'DN'} edge={edge_c:+.1f}¢<{req_edge:.1f}¢")
+
+        # 防呆③：模型价相对盘口中价超 5.0¢ 直接停手（挡突发波动 HAR 滞后，不误杀宽盘口价差）
+        book_mid_diff_c = (p_side - sm) * 100.0
+        if book_mid_diff_c > MAX_MODEL_BOOK_DIFF_C + 1e-9:
+            reject_notes.append(f"{side_lbl} 模型超盘口中价({book_mid_diff_c:+.1f}¢>{MAX_MODEL_BOOK_DIFF_C:.1f}¢)")
             continue
-        if edge_c > MAX_EDGE_C:
-            reject_notes.append(f"{'UP' if s>0 else 'DN'} 离谱分歧拒单(edge={edge_c:+.1f}¢>{MAX_EDGE_C:.0f}¢)")
+
+        # 模型主导先出心理最高价：floor(model_p - 1.5¢)
+        px_model = round(math.floor((p_side * 100.0 - MODEL_LED_MARGIN_C) + 1e-9) / 100.0, 4)
+        # 防呆①：不当冤大头（最多挂到 bid1 + 1¢，已是绝对队首）
+        px = min(px_model, round(sb + IMPROVE_STEP_PX, 4))
+        # 防撞墙记忆：若交易所刚对更高价位实锤 rejectedPostOnly，自动退一格挂单直到盘口变化/外部急拉解锁
+        wall_px = post_only_walls.get(side_str) if post_only_walls else None
+        if wall_px is not None:
+            px = min(px, round(float(wall_px) - 0.01, 4))
+        # Paper 模式无交易所异步 isPostOnly 拒单机制，保留物理防穿价上限
+        if not allow_cross_ask_probe:
+            px = min(px, round(sa - 0.01, 4))
+
+        if req_top_improve:
+            # 严格仅抢新买一(+1¢ 抢队首)：要求最终价必须严格高于当前买一
+            min_imp_px = round(sb + IMPROVE_STEP_PX, 4)
+            if px < min_imp_px - 1e-6:
+                reject_notes.append(f"{side_lbl} 仅抢队首未达{min_imp_px*100:.0f}¢(目标{px*100:.0f}¢)")
+                continue
+        else:
+            min_book_px = round(sb - 0.01, 4) if allow_bid2 else sb
+            if px < min_book_px - 1e-6:
+                lbl = "买二" if allow_bid2 else "买一"
+                reject_notes.append(f"{side_lbl} 模型价{px*100:.0f}¢<{lbl}{min_book_px*100:.0f}¢")
+                continue
+
+        if not (MIN_PRICE <= px <= MAX_PRICE):
+            continue
+        edge_c = (p_side - px) * 100.0
+        if edge_c < MODEL_LED_MARGIN_C - 1e-9:
+            reject_notes.append(f"{side_lbl} edge={edge_c:+.1f}¢<{MODEL_LED_MARGIN_C:.1f}¢")
             continue
         if edge_c <= best_e:
             continue

@@ -159,6 +159,7 @@ class Config:
     web_token: str
     web_control_key: str
     require_top_improve: bool = False
+    allow_bid2_preposition: bool = False
 
     @property
     def is_live(self) -> bool:
@@ -178,6 +179,7 @@ class Config:
         return (
             f"Config(mode={self.mode!r}, is_live={self.is_live}, markets={self.markets}, "
             f"require_top_improve={self.require_top_improve}, "
+            f"allow_bid2_preposition={self.allow_bid2_preposition}, "
             f"max_slot_risk_usd={self.max_slot_risk_usd}, max_total_loss_usd={self.max_total_loss_usd}, "
             f"chain_id={self.chain_id}, web={self.web_console_host}:{self.web_console_port})"
         )
@@ -301,6 +303,7 @@ class Config:
             web_token=web_token,
             web_control_key=get("WEB_CONTROL_KEY", ""),
             require_top_improve=_as_bool(get("REQUIRE_TOP_IMPROVE", "false"), False),
+            allow_bid2_preposition=_as_bool(get("ALLOW_BID2_PREPOSITION", "false"), False),
         )
 
     @classmethod

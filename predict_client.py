@@ -878,11 +878,11 @@ class PredictApi:
                     else max(0, min(self.CANCEL_WORKERS, int(cancel_budget)))
                 )
                 tasks.extend(
-                    loop.run_in_executor(self._cancel_pool, self._warm_worker_sync, url, hdrs, idle_thr, 0.005)
+                    loop.run_in_executor(self._cancel_pool, self._warm_worker_sync, url, hdrs, idle_thr, 0.015)
                     for _ in range(n_cancel)
                 )
             tasks.extend(
-                loop.run_in_executor(self._write_pool, self._warm_worker_sync, url, hdrs, idle_thr, 0.005)
+                loop.run_in_executor(self._write_pool, self._warm_worker_sync, url, hdrs, idle_thr, 0.015)
                 for _ in range(self.WRITE_WORKERS)
             )
             results = await asyncio.gather(*tasks, return_exceptions=True)

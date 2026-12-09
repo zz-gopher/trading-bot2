@@ -139,6 +139,7 @@ class V5ELiveBot:
     CANCEL_RETRY_FAST_MS = 25
     CANCEL_RETRY_BACKOFF_MS = 150
     CANCEL_RETRY_FAST_MAX_FAILS = 3
+    POST_ONLY_WALL_TTL_MS = 1_000
     UNKNOWN_404_MIN_CHECKS = 6
     UNKNOWN_404_SPAN_MS = 15_000
     UNKNOWN_404_MIN_AGE_MS = 20_000
@@ -183,7 +184,12 @@ class V5ELiveBot:
         self.perp = BinancePerpFeed(self.symbols, on_perp_tick=self._on_perp_tick, on_depth_tick=self._on_depth_tick)
         self.xex = CrossExchangeLeadFeed(self.symbols, on_ext_tick=self._on_ext_tick)
         self.deribit = DeribitIvFeed()
-        self.predict_ws = PredictOrderbookWS(cfg.predict_ws_url, cfg.predict_api_key, on_book=self._on_ws_book)
+        self.predict_ws = PredictOrderbookWS(
+            cfg.predict_ws_url,
+            cfg.predict_api_key,
+            on_book=self._on_ws_book,
+            on_wallet_event=self._on_wallet_event,
+        )
 
         self.windows: dict[str, WindowState] = {}
         self.market_id_to_key: dict[str, str] = {}
@@ -223,6 +229,8 @@ class V5ELiveBot:
         self._cancel_on_submit: dict[str, tuple[str, str]] = {}
         self._cancel_fail_counts: dict[str, int] = {}
         self._cancel_retry_after_ms: dict[str, int] = {}
+        self._post_only_wall: dict[tuple[str, str], tuple[float, int]] = {}
+        self._ws_reconcile_hashes: set[str] = set()
         self._order_404_state: dict[str, tuple[int, int]] = {}
         self._late_check_stage: dict[str, int] = {}
         self._settle_retry_at: dict[str, float] = {}
@@ -312,6 +320,145 @@ class V5ELiveBot:
         if urgent or not self._place_pending:
             self.express_event.set()
 
+    def _record_post_only_wall(self, spec_key: str, side_str: str, rejected_px: float, now_ms: int) -> None:
+        side_l = side_str.lower()
+        px_r = round(float(rejected_px), 4)
+        if px_r <= 0.0:
+            return
+        cur = self._post_only_wall.get((spec_key, side_l))
+        if cur is not None and now_ms < cur[1]:
+            px_r = min(px_r, cur[0])
+        self._post_only_wall[(spec_key, side_l)] = (px_r, now_ms + self.POST_ONLY_WALL_TTL_MS)
+
+    def _active_post_only_walls(self, spec_key: str, now_ms: int) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for side_l in ("up", "down"):
+            entry = self._post_only_wall.get((spec_key, side_l))
+            if entry is None:
+                continue
+            if now_ms < entry[1]:
+                out[side_l] = entry[0]
+            else:
+                self._post_only_wall.pop((spec_key, side_l), None)
+        return out
+
+    def _clear_wall_for_symbol_dir(self, symbol: str, side_str: str) -> None:
+        side_l = side_str.lower()
+        for spec in self.specs:
+            if spec.symbol == symbol:
+                self._post_only_wall.pop((spec.key, side_l), None)
+
+    def _handle_post_only_reject(self, spec_key: str, side_str: str, rejected_px: float, now_ms: int) -> None:
+        """Record Ask wall at `rejected_px` and immediately step down 1 tick (0ms) if a valid fallback exists."""
+        self._record_post_only_wall(spec_key, side_str, rejected_px, now_ms)
+        self._refresh_active_keys()
+        fallback_px = round(float(rejected_px) - 0.01, 4)
+        can_instant_fallback = False
+        ws = self.windows.get(spec_key)
+        if ws is not None and ws.book is not None and not self.cfg.require_top_improve:
+            s_sign = 1 if side_str.lower() == "up" else -1
+            sb, _, _, _ = side_book(ws.book, s_sign)
+            min_px = round(sb - 0.01, 4) if self.cfg.allow_bid2_preposition else sb
+            if sb > 0.0 and fallback_px >= max(MIN_PRICE, min_px) - 1e-6:
+                can_instant_fallback = True
+        if can_instant_fallback:
+            self._reject_wait_book_until_ms.pop(spec_key, None)
+            self._wake_requote(spec_key)
+        else:
+            self._apply_cancel_cooldown(spec_key, now_ms, now_ms, source="post_only_reject")
+
+    def _schedule_ws_reconcile(self, order_row: dict[str, Any], now_ms: int) -> None:
+        ohash = str(order_row.get("order_hash") or "").lower()
+        if not ohash or ohash in self._ws_reconcile_hashes:
+            return
+        self._ws_reconcile_hashes.add(ohash)
+
+        async def _run() -> None:
+            try:
+                await self._reconcile_live_order(order_row, now_ms)
+                self._refresh_active_keys()
+                self._wake_requote(str(order_row.get("spec_key") or ""))
+            except Exception as exc:
+                LOG.debug("钱包 WS 触发对账 %s 失败: %s", ohash[:12], exc)
+            finally:
+                self._ws_reconcile_hashes.discard(ohash)
+
+        with contextlib.suppress(RuntimeError):
+            asyncio.create_task(_run(), name="v5e-ws-reconcile")
+
+    def _on_wallet_event(self, ev: dict[str, Any], now_ms: int) -> None:
+        """Real-time `predictWalletEvents/{jwt}` handler: millisecond rejectedPostOnly fallback & fill sync."""
+        if self.mode != "live":
+            return
+        try:
+            ev_type = str(ev.get("type") or "").strip()
+            ev_l = ev_type.lower()
+            ohash = str(ev.get("orderHash") or ev.get("hash") or "").strip().lower()
+            oid = str(ev.get("orderId") or ev.get("id") or "").strip()
+            reason = str(ev.get("reason") or "").strip()
+            reason_l = reason.lower()
+            if not ohash:
+                return
+            db_row = self.ledger.get_order(ohash)
+            if db_row is None:
+                return
+            cur_st = str(db_row.get("status") or "")
+            spec_key = str(db_row.get("spec_key") or "")
+            side_str = str(db_row.get("side") or "")
+            px = float(db_row.get("price") or 0.0)
+            filled_sh = float(db_row.get("filled_shares") or 0.0)
+
+            is_post_only_rej = ("postonly" in reason_l) or ("post_only" in reason_l)
+            if ev_l == "ordernotaccepted" or (ev_l == "ordercancelled" and is_post_only_rej):
+                if cur_st in ("filled", "final", "rejected") or filled_sh > 1e-6:
+                    return
+                self._cancel_on_submit.pop(ohash, None)
+                self._clear_cancel_retry(ohash)
+                src = "post_only_reject" if is_post_only_rej else "order_not_accepted"
+                err_txt = f"WS拒单:{reason or ev_type}"
+                self.ledger.update_order(
+                    ohash,
+                    order_id=oid or None,
+                    status="rejected",
+                    final_checked_ms=now_ms,
+                    cancel_source=src,
+                    cancel_reason=err_txt,
+                    error=err_txt,
+                    event="rejected",
+                    now_ms=now_ms,
+                )
+                LOG.info(
+                    "[LIVE WS 毫秒拒单] %s %s @ %.0f¢ (%s) -> 立即退一格重挂",
+                    spec_key, side_str.upper(), px * 100, reason or ev_type,
+                )
+                if is_post_only_rej and px > 0.0:
+                    self._handle_post_only_reject(spec_key, side_str, px, now_ms)
+                else:
+                    self._refresh_active_keys()
+                    self._wake_requote(spec_key)
+                return
+
+            if ev_l == "orderaccepted":
+                if cur_st == "unknown" and oid:
+                    self.ledger.update_order(
+                        ohash, order_id=oid, status="open", active_ms=now_ms, event="open", now_ms=now_ms
+                    )
+                    self._refresh_active_keys()
+                    self.dirty_keys.add(spec_key)
+                    self.express_event.set()
+                return
+
+            if ev_l in ("ordertransactionsubmitted", "ordertransactionsuccess", "ordermarketmatchplan"):
+                if cur_st not in ("filled", "final", "not_found", "rejected"):
+                    self._schedule_ws_reconcile(dict(db_row), now_ms)
+                return
+
+            if ev_l in ("ordercancelled", "orderexpired"):
+                if cur_st in ("open", "cancelling", "unknown"):
+                    self._schedule_ws_reconcile(dict(db_row), now_ms)
+        except Exception as exc:
+            LOG.debug("处理钱包 WS 事件异常: %s", exc)
+
     def _on_spot_tick(self, symbol: str, mid: float, ts_ms: int) -> None:
         self.perp.update_spot_ref(symbol, mid, ts_ms)
         self.xex.update_spot_ref(symbol, mid, ts_ms)
@@ -320,6 +467,8 @@ class V5ELiveBot:
             if mid > 0.0:
                 self._last_entry_spot_mid[symbol] = mid
         elif mid > 0.0 and abs(mid - prev_mid) / prev_mid * 10_000.0 >= self.FAST_ENTRY_SPOT_MOVE_BPS:
+            # Fresh directional spot move -> unlock Ask wall on that side so model-led probe can fire immediately!
+            self._clear_wall_for_symbol_dir(symbol, "up" if mid > prev_mid else "down")
             triggered = False
             for spec in self.specs:
                 if spec.symbol == symbol and self._try_force_entry(spec.key, ts_ms):
@@ -335,6 +484,7 @@ class V5ELiveBot:
             if abs(p_lead) >= self.FAST_ENTRY_PERP_LEAD_BPS:
                 prev_lead = self._last_fast_perp_lead.get(symbol)
                 if prev_lead is None or abs(p_lead - prev_lead) >= self.FAST_ENTRY_PERP_STEP_BPS:
+                    self._clear_wall_for_symbol_dir(symbol, "up" if p_lead > 0.0 else "down")
                     triggered = False
                     for spec in self.specs:
                         if spec.symbol == symbol and self._try_force_entry(spec.key, ts_ms):
@@ -353,11 +503,14 @@ class V5ELiveBot:
         # Shadow parity (`shadow_lab.py#L1168`): strong OKX/Bybit pulse (|xex| >= 2.0bp) bypasses 180ms entry throttle!
         tk = self.spot.ticks.get(symbol)
         strong_xex = False
+        xex_val = 0.0
         if tk is not None and tk.mid > 0.0:
             xex_l, _, _ = self.xex.consensus_lead_bps(symbol, tk.mid, ts_ms)
             if xex_l is not None and abs(xex_l) >= 2.0:
                 strong_xex = True
+                xex_val = float(xex_l)
         if strong_xex:
+            self._clear_wall_for_symbol_dir(symbol, "up" if xex_val > 0.0 else "down")
             for spec in self.specs:
                 if spec.symbol == symbol:
                     self.dirty_keys.add(spec.key)
@@ -406,10 +559,18 @@ class V5ELiveBot:
         )
         ws.book = bk
         ws.l1_state.update(bk, now_ms)
+        wall_cleared = False
+        for s_chk, s_lbl in ((1, "up"), (-1, "down")):
+            w_cur = self._post_only_wall.get((key, s_lbl))
+            if w_cur is not None:
+                _, sa_chk, _, _ = side_book(bk, s_chk)
+                if sa_chk > w_cur[0] + 1e-6 or now_ms >= w_cur[1]:
+                    self._post_only_wall.pop((key, s_lbl), None)
+                    wall_cleared = True
         was_rej_wait = self._reject_wait_book_until_ms.pop(key, None) is not None
         self.dirty_keys.add(key)
         self._book_dirty_keys.add(key)
-        if (bbo_changed or was_rej_wait) and self._try_force_entry(key, now_ms):
+        if (bbo_changed or was_rej_wait or wall_cleared) and self._try_force_entry(key, now_ms):
             return
         if key in self._active_order_keys or not self._place_pending:
             self.express_event.set()
@@ -709,8 +870,17 @@ class V5ELiveBot:
                 )
             elif db_row is not None and not db_row.get("order_id"):
                 self.ledger.update_order(oh_low, order_id=oid, place_rtt_ms=place_rtt, active_ms=t_done, now_ms=t_done)
+            if cur_st in TERMINAL_ORDER_STATUSES:
+                # Wallet WS already finalized this order (e.g. async rejectedPostOnly arrived ahead of HTTP 201)!
+                self._cancel_on_submit.pop(oh_low, None)
+                return
             p_bid = getattr(intent, "placed_bid", None)
-            imp_tag = " [+1¢抢队首]" if (p_bid is not None and meta["price"] > float(p_bid) + 1e-4) else ""
+            if p_bid is not None and meta["price"] > float(p_bid) + 1e-4:
+                imp_tag = " [+1¢抢队首]"
+            elif p_bid is not None and meta["price"] < float(p_bid) - 1e-4:
+                imp_tag = " [-1¢买二占坑]"
+            else:
+                imp_tag = ""
             LOG.info(
                 "[LIVE 挂单] #%s %s 买%s %.4f份 @ %.0f¢%s ($%.2f | edge=%+.1f¢ | left=%.0fs | %dms)",
                 oid, ws.spec.key, intent.side.upper(), meta["shares"], meta["price"] * 100, imp_tag,
@@ -761,7 +931,10 @@ class V5ELiveBot:
                 oh_low, status="rejected", place_rtt_ms=max(0, t_rej - t_req),
                 cancel_source=rej_src, error=str(err), event="rejected", now_ms=t_rej,
             )
-            self._apply_cancel_cooldown(ws.spec.key, t_rej, t_rej, source=rej_src)
+            if rej_src == "post_only_reject":
+                self._handle_post_only_reject(ws.spec.key, intent.side, float(meta["price"]), t_rej)
+            else:
+                self._apply_cancel_cooldown(ws.spec.key, t_rej, t_rej, source=rej_src)
             LOG.info("[LIVE 挂单被拒] %s %s @ %.0f¢: %s", ws.spec.key, intent.side.upper(), meta["price"] * 100, err)
         except Exception as err:
             armed = self._cancel_on_submit.pop(oh_low, None)
@@ -1535,8 +1708,15 @@ class V5ELiveBot:
                             if spot_stale or book_stale:
                                 cancel_batch.append((o, "stale_feed", "行情/盘口断流保护撤单", None))
                             continue
+                        walls_c = self._active_post_only_walls(key, now_ms) if self.mode == "live" else {}
                         sig: CancelSignal | None = evaluate_v5e_cancel(
-                            o, ctx, now_ms, p_up, is_book_event=(key in book_dirty)
+                            o,
+                            ctx,
+                            now_ms,
+                            p_up,
+                            is_book_event=(key in book_dirty),
+                            post_only_wall_px=walls_c.get(str(o["side"])),
+                            allow_cross_ask_probe=(self.mode == "live"),
                         )
                         if sig is not None:
                             s_sign = 1 if str(o["side"]) == "up" else -1
@@ -1602,6 +1782,7 @@ class V5ELiveBot:
                                 continue
                             self._last_entry_ms[key] = now_p
                             self._last_entry_spot_mid[ctx.symbol] = ctx.spot_mid
+                            walls_e = self._active_post_only_walls(key, now_p) if self.mode == "live" else {}
                             intent, note = evaluate_v5e_entry(
                                 self.cfg,
                                 ctx,
@@ -1612,6 +1793,8 @@ class V5ELiveBot:
                                 unsettled_risk_usd=self.ledger.unsettled_risk_usd(self.mode, now_ms=now_p),
                                 cum_realized_pnl=cum_pnl,
                                 p_up=p_up,
+                                post_only_walls=walls_e,
+                                allow_cross_ask_probe=(self.mode == "live"),
                             )
                             ws.last_status_note = note
                             if intent is None:
@@ -1969,8 +2152,12 @@ class V5ELiveBot:
             ):
                 try:
                     await self.api.ensure_auth(min_ttl_s=self.api.JWT_PROACTIVE_REFRESH_S)
+                    if self.api.jwt:
+                        self.predict_ws.set_wallet_jwt(self.api.jwt)
                 except Exception as exc:
                     LOG.warning("后台提前续期 JWT 失败: %s", exc)
+            elif self.api.jwt:
+                self.predict_ws.set_wallet_jwt(self.api.jwt)
 
             # 2) Hot-pool Keep-Alive warm-up: strictly warm `_cancel_pool` ONLY when 0 active/inflight orders exist!
             probe_path = ""
@@ -2146,6 +2333,7 @@ class V5ELiveBot:
             "available_markets": list(ALL_MARKET_KEYS),
             "active_markets": list(self.cfg.markets),
             "require_top_improve": bool(self.cfg.require_top_improve),
+            "allow_bid2_preposition": bool(self.cfg.allow_bid2_preposition),
             "markets": mkt_rows,
             "active_orders": [
                 {
@@ -2264,6 +2452,17 @@ class V5ELiveBot:
                 else:
                     new_rti = self.cfg.require_top_improve
 
+                raw_b2 = data.get("allow_bid2_preposition")
+                if raw_b2 is not None:
+                    if isinstance(raw_b2, bool):
+                        new_b2 = raw_b2
+                    elif isinstance(raw_b2, str) and raw_b2.strip().lower() in ("true", "false", "1", "0"):
+                        new_b2 = raw_b2.strip().lower() in ("true", "1")
+                    else:
+                        return {"ok": False, "message": "allow_bid2_preposition 必须为布尔值"}
+                else:
+                    new_b2 = self.cfg.allow_bid2_preposition
+
                 live_oid_c: list[tuple[dict[str, Any], str, str, str | None]] = []
                 live_rec_c: list[tuple[dict[str, Any], str, str, str | None]] = []
                 cancelled_n = 0
@@ -2313,7 +2512,12 @@ class V5ELiveBot:
                             self._book_dirty_keys.discard(rk)
                             self._pending_book_dirty_keys.discard(rk)
 
-                    self.cfg = replace(self.cfg, markets=new_mkts, require_top_improve=new_rti)
+                    self.cfg = replace(
+                        self.cfg,
+                        markets=new_mkts,
+                        require_top_improve=new_rti,
+                        allow_bid2_preposition=new_b2,
+                    )
                     self.specs = self.cfg.active_specs()
                     for ak in added_keys:
                         self.dirty_keys.add(ak)
@@ -2335,15 +2539,18 @@ class V5ELiveBot:
                     asyncio.create_task(self.roll_and_discover(), name="v5e-dynamic-discover")
                 self.express_event.set()
                 self.refresh_console_snapshot()
-                mode_lbl = "仅宽盘口+1¢抢队首" if new_rti else "允许1¢窄盘口纯买一"
+                mode_lbl = "仅+1¢抢新队首" if new_rti else ("模型主导+买二占坑" if new_b2 else "模型主导(买一/+1¢抢队首)")
                 canc_msg = f"（停用 {', '.join(removed_keys)} 已撤 {cancelled_n} 笔）" if cancelled_n else ""
-                LOG.info("[控制台动态配置] markets=%s require_top_improve=%s removed=%s added=%s cancelled=%d",
-                         ",".join(new_mkts), new_rti, removed_keys, added_keys, cancelled_n)
+                LOG.info(
+                    "[控制台动态配置] markets=%s require_top_improve=%s allow_bid2=%s removed=%s added=%s cancelled=%d",
+                    ",".join(new_mkts), new_rti, new_b2, removed_keys, added_keys, cancelled_n,
+                )
                 return {
                     "ok": True,
                     "message": f"已热生效：{', '.join(new_mkts)}{canc_msg} ｜ 挂单模式：{mode_lbl}",
                     "active_markets": list(new_mkts),
                     "require_top_improve": new_rti,
+                    "allow_bid2_preposition": new_b2,
                 }
 
             if action == "redeem":
@@ -2625,7 +2832,9 @@ class V5ELiveBot:
             assert self.wallet is not None
             LOG.info("实盘钱包 maker=%s signer=%s chain=%d", self.wallet.maker, self.wallet.signer, self.cfg.chain_id)
             await self.api.ensure_auth()
-            LOG.info("Predict JWT 登录成功")
+            if self.api.jwt:
+                self.predict_ws.set_wallet_jwt(self.api.jwt)
+            LOG.info("Predict JWT 登录成功（已同步钱包事件 WS）")
             await self.cleanup_startup_orphan_orders()
 
         await self.roll_and_discover()

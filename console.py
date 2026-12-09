@@ -356,6 +356,7 @@ body.locked .main-area{display:none}
           <div class="row" style="margin-top:0">
             <span class="mut">挂单模式：</span>
             <button id="btnToggleImprove" class="sm">—</button>
+            <button id="btnToggleBid2" class="sm">—</button>
           </div>
         </div>
       </section>
@@ -603,8 +604,8 @@ function renderState() {
   addKv(rkv, "BNB-15M", `$${Number((lims.BNB||{}).order_usd||0).toFixed(2)} / 笔 × 最多 ${(lims.BNB||{}).max_fills||2} 笔`);
   addKv(rkv, "单局三币上限", `$${Number(rk.max_slot_risk_usd||0).toFixed(2)} ｜ 跨窗口总敞口上限 $${Number(rk.max_open_usd||0).toFixed(2)}`);
   addKv(rkv, "总止损硬停机", `-$${Number(rk.max_total_loss_usd||50).toFixed(2)} (触发写锁文件 + exit 0，systemd 绝不自动重启)`);
-  const impTxt = state.require_top_improve ? "仅宽盘口+1¢抢队首(edge≥0.5¢)" : "宽盘口+1¢(≥0.5¢)/窄盘口纯买一(≥1.0¢)";
-  addKv(rkv, "当前策略规则", `纯四尺度HAR(df=6.5) · IV/σ≤1.60事件熔断 · ${impTxt} · edge≤8¢ · OBI≥-0.15 · left≥120s · 抽梯/回撤/永续快撤`);
+  const impTxt = state.require_top_improve ? "仅+1¢抢新队首" : (state.allow_bid2_preposition ? "模型主导+买二占坑" : "模型主导(买一/+1¢抢队首)");
+  addKv(rkv, "当前策略规则", `模型主导(margin=1.5¢ · 主动追新队首 · 钱包WS拒单秒退) · 模型-中价≤5.0¢ · ${impTxt} · IV/σ≤1.60 · left≥120s`);
 
   renderMarketCards();
   renderMarkets();
@@ -675,8 +676,14 @@ function renderMarketCards() {
   const rti = !!(state && state.require_top_improve);
   const btnImp = $("btnToggleImprove");
   if (btnImp) {
-    btnImp.textContent = rti ? "✅ 仅宽盘口 +1¢ 抢队首（点此切换允许1¢）" : "⚡ 允许 1¢ 窄盘口纯买一（点此切换仅抢队首）";
+    btnImp.textContent = rti ? "✅ 仅 +1¢ 抢新队首（点此允许退买一）" : "⚡ 模型主导抢队首/退买一（点此仅抢队首）";
     btnImp.className = "sm " + (rti ? "ok" : "warn");
+  }
+  const b2 = !!(state && state.allow_bid2_preposition);
+  const btnB2 = $("btnToggleBid2");
+  if (btnB2) {
+    btnB2.textContent = b2 ? "🎯 买二占坑：开（点此关闭）" : "🛡 买二占坑：关（点此开启）";
+    btnB2.className = "sm " + (b2 ? "ok" : "");
   }
 }
 
@@ -840,6 +847,10 @@ $("btnAllMkts").addEventListener("click", () => {
 $("btnToggleImprove").addEventListener("click", () => {
   const cur = !!(state && state.require_top_improve);
   sendAction({ action: "set_markets", require_top_improve: !cur }, true);
+});
+$("btnToggleBid2").addEventListener("click", () => {
+  const cur = !!(state && state.allow_bid2_preposition);
+  sendAction({ action: "set_markets", allow_bid2_preposition: !cur }, true);
 });
 
 let exporting = false;

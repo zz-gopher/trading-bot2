@@ -260,32 +260,46 @@ def normalize_book(
 
 
 class PredictOrderbookWS:
-    """Predict.fun Orderbook WS (`predictOrderbook/<market_id>`) with version guard & heartbeat echo."""
+    """Predict.fun Orderbook + Wallet Event WS (`predictOrderbook/<id>` + `predictWalletEvents/<jwt>`)."""
 
     TOPIC_PREFIX = "predictOrderbook/"
+    WALLET_TOPIC_PREFIX = "predictWalletEvents/"
 
     def __init__(
         self,
         ws_url: str,
         api_key: str,
         on_book: Callable[[str, tuple[tuple[float, float], ...] | None, tuple[tuple[float, float], ...] | None, int], None],
+        on_wallet_event: Callable[[dict[str, Any], int], None] | None = None,
     ):
         self.ws_url = ws_url
         self.api_key = api_key
         self.on_book = on_book
+        self.on_wallet_event = on_wallet_event
         self.wanted: set[str] = set()
         self.subscribed: set[str] = set()
         self.versions: dict[str, int] = {}
+        self.wallet_jwt: str = ""
+        self._subscribed_wallet_jwt: str = ""
+        self._wallet_refused_until: float = 0.0
         self._pending_req: dict[int, tuple[str, str]] = {}
         self._refused_until: dict[str, float] = {}
         self.wake = asyncio.Event()
         self.connected = False
         self.msg_count = 0
+        self.wallet_msg_count = 0
         self.req_id = 0
 
     def set_wanted(self, market_ids: set[str]) -> None:
         if market_ids != self.wanted:
             self.wanted = set(market_ids)
+            self.wake.set()
+
+    def set_wallet_jwt(self, jwt: str) -> None:
+        tok = (jwt or "").strip()
+        if tok != self.wallet_jwt:
+            self.wallet_jwt = tok
+            self._wallet_refused_until = 0.0
             self.wake.set()
 
     def handle_response(self, msg: dict[str, Any]) -> None:
@@ -294,18 +308,29 @@ class PredictOrderbookWS:
             rid = int(msg.get("requestId"))  # type: ignore[arg-type]
         except (TypeError, ValueError):
             return
-        method, mid = self._pending_req.pop(rid, ("", ""))
-        if not mid:
+        method, target = self._pending_req.pop(rid, ("", ""))
+        if not target:
             return
         err = msg.get("error")
         if msg.get("success") is False or (msg.get("success") is None and err):
             if method == "subscribe":
-                self.subscribed.discard(mid)
-                self._refused_until[mid] = time.monotonic() + 5.0
+                self.subscribed.discard(target)
+                self._refused_until[target] = time.monotonic() + 5.0
                 self.wake.set()
-            LOG.warning("Predict WS %s %s 被拒绝: %s", method, self.TOPIC_PREFIX + mid, err)
+                LOG.warning("Predict WS %s %s 被拒绝: %s", method, self.TOPIC_PREFIX + target, err)
+            elif method == "subscribe_wallet":
+                if self._subscribed_wallet_jwt == target:
+                    self._subscribed_wallet_jwt = ""
+                self._wallet_refused_until = time.monotonic() + 5.0
+                self.wake.set()
+                LOG.warning("Predict WS subscribe predictWalletEvents/<jwt> 被拒绝: %s", err)
+            else:
+                lbl = "predictWalletEvents/<jwt>" if method == "unsubscribe_wallet" else (self.TOPIC_PREFIX + target)
+                LOG.warning("Predict WS %s %s 被拒绝: %s", method, lbl, err)
         elif method == "subscribe":
-            self._refused_until.pop(mid, None)
+            self._refused_until.pop(target, None)
+        elif method == "subscribe_wallet":
+            self._wallet_refused_until = 0.0
 
     async def run(self, stopping: asyncio.Event) -> None:
         backoff = 2.0
@@ -326,6 +351,8 @@ class PredictOrderbookWS:
             self.connected = True
             self.subscribed.clear()
             self.versions.clear()
+            self._subscribed_wallet_jwt = ""
+            self._wallet_refused_until = 0.0
             self._pending_req.clear()
             self._refused_until.clear()
             self.wake.set()
@@ -337,6 +364,37 @@ class PredictOrderbookWS:
                     self.wake.clear()
                     now_m = time.monotonic()
                     next_retry_s = 15.0
+                    # Sync wallet lifecycle events stream (`predictWalletEvents/<jwt>`) on same WS connection
+                    if self.on_wallet_event is not None:
+                        if self._subscribed_wallet_jwt and self._subscribed_wallet_jwt != self.wallet_jwt:
+                            old_jwt = self._subscribed_wallet_jwt
+                            self.req_id += 1
+                            self._pending_req[self.req_id] = ("unsubscribe_wallet", old_jwt)
+                            await asyncio.wait_for(
+                                ws.send(json.dumps({
+                                    "method": "unsubscribe",
+                                    "requestId": self.req_id,
+                                    "params": [self.WALLET_TOPIC_PREFIX + old_jwt],
+                                })),
+                                timeout=10.0,
+                            )
+                            self._subscribed_wallet_jwt = ""
+                        if self.wallet_jwt and self._subscribed_wallet_jwt != self.wallet_jwt:
+                            if now_m < self._wallet_refused_until:
+                                next_retry_s = min(next_retry_s, max(0.5, self._wallet_refused_until - now_m))
+                            else:
+                                cur_jwt = self.wallet_jwt
+                                self.req_id += 1
+                                self._pending_req[self.req_id] = ("subscribe_wallet", cur_jwt)
+                                await asyncio.wait_for(
+                                    ws.send(json.dumps({
+                                        "method": "subscribe",
+                                        "requestId": self.req_id,
+                                        "params": [self.WALLET_TOPIC_PREFIX + cur_jwt],
+                                    })),
+                                    timeout=10.0,
+                                )
+                                self._subscribed_wallet_jwt = cur_jwt
                     for mid in list(self.wanted - self.subscribed):
                         until = self._refused_until.get(mid, 0.0)
                         if now_m < until:
@@ -393,6 +451,11 @@ class PredictOrderbookWS:
                         t_hb = asyncio.create_task(_send_hb(json.dumps({"method": "heartbeat", "data": msg.get("data")})))
                         hb_tasks.add(t_hb)
                         t_hb.add_done_callback(hb_tasks.discard)
+                    elif topic.startswith(self.WALLET_TOPIC_PREFIX):
+                        data = msg.get("data")
+                        if isinstance(data, dict) and self.on_wallet_event is not None:
+                            self.wallet_msg_count += 1
+                            self.on_wallet_event(data, int(time.time() * 1000))
                     elif topic.startswith(self.TOPIC_PREFIX):
                         mid = topic[len(self.TOPIC_PREFIX):]
                         data = msg.get("data")
