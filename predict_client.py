@@ -729,10 +729,15 @@ class PredictApi:
     PARALLEL = 12
     READ_PARALLEL = 6
     WRITE_WORKERS = 3
-    CANCEL_WORKERS = 2
+    CANCEL_WORKERS = 4
     BACKOFF_SECONDS = 20.0
-    SESSION_MAX_IDLE_S = 45.0  # Safety-net recycle for idle Keep-Alive sockets before Cloudflare/ALB half-open drop!
-    WARM_IDLE_S = 18.0         # Proactively warm idle hot-pool sockets so worst-case 18s + 10s + 15s TTL < 45s!
+    SESSION_MAX_IDLE_S = 45.0  # Legacy reference threshold; hot-path _get_session never tears down warm sockets!
+    WARM_IDLE_S = 15.0         # Proactively warm idle hot-pool sockets every 15s off the trading hot path!
+    CANCEL_HEDGE_DELAY_S = 0.12
+    CANCEL_CONNECT_TIMEOUT_S = 0.35
+    CANCEL_READ_TIMEOUT_S = 0.45
+    CREATE_CONNECT_TIMEOUT_S = 0.40
+    CREATE_READ_TIMEOUT_S = 1.0
     JWT_PROACTIVE_REFRESH_S = 600.0
     JWT_SOFT_REFRESH_S = 300.0
     JWT_CANCEL_HARD_MARGIN_S = 30.0
@@ -764,10 +769,7 @@ class PredictApi:
             return None
         now_m = time.monotonic()
         sess = getattr(self._tls, "session", None)
-        last_used = float(getattr(self._tls, "last_used", 0.0) or 0.0)
-        if sess is not None and last_used > 0.0 and (now_m - last_used) >= self.SESSION_MAX_IDLE_S:
-            sess = self._reset_session()
-        elif sess is None:
+        if sess is None:
             sess = _make_keepalive_session(pool_connections=2, pool_maxsize=4)
             self._tls.session = sess
             if sess is not None:
@@ -826,13 +828,13 @@ class PredictApi:
             _http_sync(
                 url,
                 None,
-                2.0,
+                1.0,
                 headers,
                 True,
                 self._get_session,
                 self._reset_session,
                 False,
-                1.0,
+                0.5,
             )
             rem = stagger_s - (time.monotonic() - now_m)
             if rem > 0.0:
@@ -853,11 +855,12 @@ class PredictApi:
         *,
         min_idle_s: float | None = None,
         include_cancel: bool = True,
+        cancel_budget: int | None = None,
     ) -> int:
-        """Keep `_cancel_pool` (2) and `_write_pool` (3) TCP+TLS sockets warm off the trading hot path.
+        """Keep `_cancel_pool` (4) and `_write_pool` (3) TCP+TLS sockets warm off the trading hot path.
 
-        Pass `include_cancel=False` whenever active/inflight orders exist so warm-up probes NEVER
-        compete with urgent POST /orders/remove on `_cancel_pool`.
+        Pass `include_cancel=False` to skip `_cancel_pool`, or `cancel_budget=2` while orders are resting
+        so at least 2 of 4 cancel workers ALWAYS remain 100% free for instant primary + hedged cancel.
         """
         if _requests is None or not probe_path or self._warming or self.cooldown_left(is_cancel=False) > 0:
             return 0
@@ -869,9 +872,14 @@ class PredictApi:
             idle_thr = self.WARM_IDLE_S if min_idle_s is None else max(2.0, float(min_idle_s))
             tasks = []
             if include_cancel:
+                n_cancel = (
+                    self.CANCEL_WORKERS
+                    if cancel_budget is None
+                    else max(0, min(self.CANCEL_WORKERS, int(cancel_budget)))
+                )
                 tasks.extend(
                     loop.run_in_executor(self._cancel_pool, self._warm_worker_sync, url, hdrs, idle_thr, 0.005)
-                    for _ in range(self.CANCEL_WORKERS)
+                    for _ in range(n_cancel)
                 )
             tasks.extend(
                 loop.run_in_executor(self._write_pool, self._warm_worker_sync, url, hdrs, idle_thr, 0.005)
@@ -1182,10 +1190,10 @@ class PredictApi:
                 "POST",
                 "/orders",
                 body,
-                timeout=4.0,
+                timeout=self.CREATE_READ_TIMEOUT_S,
                 priority=True,
                 before_send=before_send,
-                connect_timeout=1.5,
+                connect_timeout=self.CREATE_CONNECT_TIMEOUT_S,
             )
         except OrderNotSent:
             raise
@@ -1212,17 +1220,8 @@ class PredictApi:
             "code": str(data.get("code") or ""),
         }
 
-    async def remove_orders(self, ids: list[str]) -> dict[str, list[str]]:
-        if not ids:
-            return {"removed": [], "noop": []}
-        ans = await self.authed(
-            "POST",
-            "/orders/remove",
-            {"data": {"ids": [str(i) for i in ids]}},
-            timeout=1.5,
-            priority=True,
-            connect_timeout=1.0,
-        )
+    @staticmethod
+    def _parse_remove_response(ans: Any) -> dict[str, list[str]]:
         if not isinstance(ans, dict) or ans.get("success") is False:
             raise ApiError(f"撤单被拒: {json.dumps(ans, ensure_ascii=False)[:240]}")
         data = ans.get("data") if isinstance(ans.get("data"), dict) else ans
@@ -1231,13 +1230,122 @@ class PredictApi:
             "noop": [str(i) for i in (data.get("noop") or [])],
         }
 
-    async def get_order_by_hash(self, order_hash: str, *, priority: bool = False, timeout: float = 12.0) -> dict | None:
+    @staticmethod
+    def _is_hedgeable_cancel_error(exc: BaseException) -> bool:
+        """True for transient transport/timeout/5xx errors where a 2nd warm lane can rescue immediately."""
+        if isinstance(exc, OrderNotSent):
+            return False
+        if isinstance(exc, ApiError):
+            if exc.status in (400, 401, 403, 404, 422, 429):
+                return False
+            return exc.status == 0 or exc.status >= 500
+        return isinstance(exc, Exception)
+
+    async def remove_orders(self, ids: list[str]) -> dict[str, list[str]]:
+        if not ids:
+            return {"removed": [], "noop": []}
+        payload = {"data": {"ids": [str(i) for i in ids]}}
+        # Only await auth upfront if JWT is missing or inside hard 30s margin so normal soft-window
+        # background refresh never runs ahead of the primary cancel HTTP call.
+        now_s = time.time()
+        if (not self.jwt) or (self.jwt_exp and now_s >= self.jwt_exp - self.JWT_CANCEL_HARD_MARGIN_S):
+            await self.ensure_auth(is_cancel=True)
+
+        won = threading.Event()
+
+        def _abort_if_won() -> str:
+            return "撤单已由竞速通道完成" if won.is_set() else ""
+
+        async def _send_once() -> dict[str, list[str]]:
+            ans = await self.authed(
+                "POST",
+                "/orders/remove",
+                payload,
+                timeout=self.CANCEL_READ_TIMEOUT_S,
+                priority=True,
+                before_send=_abort_if_won,
+                connect_timeout=self.CANCEL_CONNECT_TIMEOUT_S,
+            )
+            return self._parse_remove_response(ans)
+
+        def _consume_loser(fut: asyncio.Task[Any]) -> None:
+            if not fut.cancelled():
+                with contextlib.suppress(BaseException):
+                    fut.exception()
+
+        primary = asyncio.create_task(_send_once(), name="v5e-cancel-primary")
+        hedge: asyncio.Task[dict[str, list[str]]] | None = None
+        try:
+            hedge_delay = float(self.CANCEL_HEDGE_DELAY_S)
+            if hedge_delay <= 0.0:
+                res = await primary
+                won.set()
+                return res
+
+            done, _ = await asyncio.wait({primary}, timeout=hedge_delay)
+            if primary in done:
+                try:
+                    res = primary.result()
+                    won.set()
+                    return res
+                except BaseException as primary_err:
+                    if not self._is_hedgeable_cancel_error(primary_err) or self.cooldown_left(is_cancel=True) > 0:
+                        raise
+                    res = await _send_once()
+                    won.set()
+                    return res
+
+            # Primary still in flight past CANCEL_HEDGE_DELAY_S (120ms): keep primary alive and race a 2nd warm lane!
+            if self.cooldown_left(is_cancel=True) > 0:
+                res = await primary
+                won.set()
+                return res
+
+            hedge = asyncio.create_task(_send_once(), name="v5e-cancel-hedge")
+            pending: set[asyncio.Task[dict[str, list[str]]]] = {primary, hedge}
+            last_err: BaseException | None = None
+            while pending:
+                finished, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for t in finished:
+                    try:
+                        res = t.result()
+                        won.set()
+                        for other in (pending | finished):
+                            if other is not t:
+                                if other.done():
+                                    _consume_loser(other)
+                                else:
+                                    other.add_done_callback(_consume_loser)
+                        return res
+                    except BaseException as exc:
+                        last_err = exc
+            assert last_err is not None
+            raise last_err
+        except asyncio.CancelledError:
+            won.set()
+            if not primary.done():
+                primary.cancel()
+                primary.add_done_callback(_consume_loser)
+            if hedge is not None and not hedge.done():
+                hedge.cancel()
+                hedge.add_done_callback(_consume_loser)
+            raise
+
+    async def get_order_by_hash(
+        self,
+        order_hash: str,
+        *,
+        priority: bool = False,
+        timeout: float = 12.0,
+        connect_timeout: float | None = None,
+    ) -> dict | None:
         try:
             ans = await self.authed(
                 "GET",
                 f"/orders/{urllib.parse.quote(order_hash)}",
                 timeout=timeout,
                 priority=priority,
+                connect_timeout=connect_timeout,
             )
         except ApiError as err:
             if err.status == 404:

@@ -134,6 +134,11 @@ class V5ELiveBot:
     CANCEL_BATCH_SIZE = 50
     LIVE_SYNC_INTERVAL_S = 0.25
     LIVE_NEW_ORDER_GRACE_MS = 600
+    URGENT_RECONCILE_TIMEOUT_S = 0.45
+    URGENT_RECONCILE_CONNECT_S = 0.35
+    CANCEL_RETRY_FAST_MS = 25
+    CANCEL_RETRY_BACKOFF_MS = 150
+    CANCEL_RETRY_FAST_MAX_FAILS = 3
     UNKNOWN_404_MIN_CHECKS = 6
     UNKNOWN_404_SPAN_MS = 15_000
     UNKNOWN_404_MIN_AGE_MS = 20_000
@@ -216,6 +221,8 @@ class V5ELiveBot:
         self._cancelling_oids: set[str] = set()
         self._cancelling_hashes: set[str] = set()
         self._cancel_on_submit: dict[str, tuple[str, str]] = {}
+        self._cancel_fail_counts: dict[str, int] = {}
+        self._cancel_retry_after_ms: dict[str, int] = {}
         self._order_404_state: dict[str, tuple[int, int]] = {}
         self._late_check_stage: dict[str, int] = {}
         self._settle_retry_at: dict[str, float] = {}
@@ -769,16 +776,32 @@ class V5ELiveBot:
             # huice 1.150.0 rule: HTTP 409 / network timeout MUST stay `unknown` & hold risk cap until reconciled!
             self.ledger.update_order(oh_low, status="unknown", error=str(err), event="unknown", now_ms=t_err)
             LOG.warning("[LIVE 挂单状态未知/保留风控占用] %s hash=%s: %s", ws.spec.key, oh_low[:12], err)
-            if armed is not None:
+            if armed is not None or self.api.jwt or self.wallet is not None:
                 try:
-                    row = await self.api.get_order_by_hash(oh_low, priority=True, timeout=1.0)
+                    row = await self.api.get_order_by_hash(
+                        oh_low,
+                        priority=True,
+                        timeout=self.URGENT_RECONCILE_TIMEOUT_S,
+                        connect_timeout=self.URGENT_RECONCILE_CONNECT_S,
+                    )
                 except Exception:
                     row = None
                 if row is not None and db_row is not None:
                     self._apply_live_order_row(db_row, row, self.now_ms())
+                    armed_now = armed or self._cancel_on_submit.pop(oh_low, None)
                     after = self.ledger.get_order(oh_low)
-                    if after is not None and after.get("order_id") and str(after["status"]) in ("open", "cancelling", "unknown"):
-                        await self._cancel_single_live_oid(after, armed[0], f"{armed[1]}(超时补撤)", self.now_ms())
+                    if (
+                        armed_now is not None
+                        and after is not None
+                        and after.get("order_id")
+                        and str(after["status"]) in ("open", "cancelling", "unknown")
+                    ):
+                        await self._cancel_single_live_oid(
+                            after, armed_now[0], f"{armed_now[1]}(超时补撤)", self.now_ms()
+                        )
+                    elif after is not None and str(after["status"]) == "open":
+                        self.dirty_keys.add(ws.spec.key)
+                        self.express_event.set()
         finally:
             self._inflight_submit_hashes.discard(oh_low)
 
@@ -843,6 +866,43 @@ class V5ELiveBot:
                 fill_ms + POST_FILL_COOLDOWN_MS,
             )
 
+    def _wake_cancel_retry(self, spec_key: str) -> None:
+        if self.stopping.is_set():
+            return
+        self.dirty_keys.add(spec_key)
+        self.express_event.set()
+
+    def _clear_cancel_retry(self, ohash: str) -> None:
+        oh = ohash.lower()
+        self._cancel_fail_counts.pop(oh, None)
+        self._cancel_retry_after_ms.pop(oh, None)
+
+    def _schedule_cancel_retry(self, ohash: str, spec_key: str) -> int:
+        oh = ohash.lower()
+        now_ms = self.now_ms()
+        if len(self._cancel_fail_counts) > 512:
+            self._cancel_fail_counts = {
+                k: v for k, v in self._cancel_fail_counts.items()
+                if self._cancel_retry_after_ms.get(k, 0) > now_ms - 60_000
+            }
+            self._cancel_retry_after_ms = {
+                k: v for k, v in self._cancel_retry_after_ms.items() if k in self._cancel_fail_counts
+            }
+        fails = self._cancel_fail_counts.get(oh, 0) + 1
+        self._cancel_fail_counts[oh] = fails
+        delay_ms = (
+            self.CANCEL_RETRY_FAST_MS
+            if fails <= self.CANCEL_RETRY_FAST_MAX_FAILS
+            else self.CANCEL_RETRY_BACKOFF_MS
+        )
+        self._cancel_retry_after_ms[oh] = now_ms + delay_ms
+        try:
+            loop = asyncio.get_running_loop()
+            loop.call_later(delay_ms / 1000.0, self._wake_cancel_retry, spec_key)
+        except RuntimeError:
+            self._wake_cancel_retry(spec_key)
+        return delay_ms
+
     def _refresh_active_keys(self) -> None:
         self._active_order_keys = {str(o["spec_key"]) for o in self.ledger.active_orders(self.mode)}
 
@@ -853,7 +913,12 @@ class V5ELiveBot:
             order["status"] = str(cur_db["status"])
             return
         try:
-            row = await self.api.get_order_by_hash(ohash, priority=True, timeout=0.8)
+            row = await self.api.get_order_by_hash(
+                ohash,
+                priority=True,
+                timeout=self.URGENT_RECONCILE_TIMEOUT_S,
+                connect_timeout=self.URGENT_RECONCILE_CONNECT_S,
+            )
         except Exception as err:
             LOG.debug("撤单后即时对账 %s 失败: %s", ohash[:12], err)
             latest = self.ledger.get_order(ohash)
@@ -911,6 +976,7 @@ class V5ELiveBot:
             removed_s = set(ans["removed"])
             noop_s = set(ans["noop"])
             if oid in (removed_s | noop_s):
+                self._clear_cancel_retry(ohash)
                 was_noop = oid in noop_s and oid not in removed_s
                 t_done = self.now_ms()
                 rtt = max(0, t_done - t_req)
@@ -941,14 +1007,12 @@ class V5ELiveBot:
                     self._refresh_active_keys()
                     self._wake_requote(spec_key)
                 return True
-            LOG.warning("[LIVE 撤单未确认，快速重试] #%s", oid)
-            self.dirty_keys.add(spec_key)
-            self.express_event.set()
+            delay_ms = self._schedule_cancel_retry(ohash, spec_key)
+            LOG.warning("[LIVE 撤单未确认，%dms 后快速重试] #%s", delay_ms, oid)
             return False
         except Exception as err:
-            LOG.warning("[LIVE 撤单异常，快速重试] #%s: %s", oid, err)
-            self.dirty_keys.add(spec_key)
-            self.express_event.set()
+            delay_ms = self._schedule_cancel_retry(ohash, spec_key)
+            LOG.warning("[LIVE 撤单异常，%dms 后快速重试] #%s: %s", delay_ms, oid, err)
             return False
         finally:
             self._cancelling_oids.discard(oid)
@@ -1067,6 +1131,7 @@ class V5ELiveBot:
                             with self.ledger.batch():
                                 for o, src, rsn, is_np in confirmed:
                                     oh_c = str(o["order_hash"]).lower()
+                                    self._clear_cancel_retry(oh_c)
                                     self._apply_cancel_cooldown(str(o["spec_key"]), t_req, t_done, source=src, was_noop=is_np)
                                     db_r = self.ledger.get_order(oh_c)
                                     if db_r is not None and str(db_r.get("status") or "") in TERMINAL_ORDER_STATUSES:
@@ -1109,8 +1174,14 @@ class V5ELiveBot:
                 async def _rec_no_oid(ord_row: dict[str, Any], src: str, rsn: str, cjson: str | None) -> None:
                     oh = str(ord_row["order_hash"]).lower()
                     try:
-                        row = await self.api.get_order_by_hash(oh, priority=True, timeout=0.8)
+                        row = await self.api.get_order_by_hash(
+                            oh,
+                            priority=True,
+                            timeout=self.URGENT_RECONCILE_TIMEOUT_S,
+                            connect_timeout=self.URGENT_RECONCILE_CONNECT_S,
+                        )
                     except Exception:
+                        self._schedule_cancel_retry(oh, str(ord_row["spec_key"]))
                         return
                     if row is not None:
                         self._apply_live_order_row(ord_row, row, now_ms)
@@ -1210,13 +1281,15 @@ class V5ELiveBot:
                 event="reconciled" if (new_status != cur_status or delta > 1e-6) else "",
                 now_ms=now_ms,
             )
+            if new_status in TERMINAL_ORDER_STATUSES:
+                self._clear_cancel_retry(ohash)
 
     async def _reconcile_live_order(
         self, order: dict[str, Any], now_ms: int, *, open_list_complete: bool = False
     ) -> None:
         ohash = str(order["order_hash"]).lower()
         try:
-            row = await self.api.get_order_by_hash(ohash)
+            row = await self.api.get_order_by_hash(ohash, timeout=1.5, connect_timeout=0.5)
         except Exception as err:
             LOG.debug("查询订单 %s 失败: %s", ohash[:12], err)
             return
@@ -1428,10 +1501,17 @@ class V5ELiveBot:
                                 if not oid_cur and oh_low in self._inflight_submit_hashes:
                                     continue
                                 # In-flight cancel HTTP stays guarded by 2s; if previous cancel attempt already failed
-                                # (no longer in _cancelling_oids / _cancelling_hashes), retry rapidly after 100ms!
+                                # (no longer in _cancelling_oids / _cancelling_hashes), retry after 25ms (150ms after 3 fails)!
                                 inflight_c = (oid_cur in self._cancelling_oids) or (oh_low in self._cancelling_hashes)
-                                retry_ms = 2_000 if inflight_c else 100
-                                if now_ms - int(o.get("cancel_sent_ms") or 0) >= retry_ms:
+                                if inflight_c:
+                                    ready_retry = (now_ms - int(o.get("cancel_sent_ms") or 0)) >= 2_000
+                                else:
+                                    retry_after = self._cancel_retry_after_ms.get(oh_low, 0)
+                                    if retry_after > 0:
+                                        ready_retry = now_ms >= retry_after
+                                    else:
+                                        ready_retry = (now_ms - int(o.get("cancel_sent_ms") or 0)) >= self.CANCEL_RETRY_FAST_MS
+                                if ready_retry:
                                     cancel_batch.append((o, "retry", "撤单失败快速重试" if not inflight_c else "撤单超时重试", None))
                             continue
                         # Only drain / stop-loss force-cancels resting orders; `pause` only blocks NEW entries!
@@ -1906,18 +1986,24 @@ class V5ELiveBot:
                 warm_interval = 5.0 if pre_open else 10.0
                 if (now_m - self._last_pool_warm_mono) >= warm_interval:
                     self._last_pool_warm_mono = now_m
-                    min_idle = 12.0 if pre_open else self.api.WARM_IDLE_S
-                    can_warm_cancel = not (
+                    min_idle = 10.0 if pre_open else self.api.WARM_IDLE_S
+                    no_active = not (
                         self._active_order_keys
                         or self._inflight_submits
                         or self._inflight_cancels
+                        or self._cancelling_oids
                         or self.ledger.active_orders(self.mode)
                     )
+                    no_cancel_busy = not (self._inflight_cancels or self._cancelling_oids)
+                    # With CANCEL_WORKERS=4: warm all 4 when completely idle; when orders are resting
+                    # (and no cancel is in flight), warm at most 2 idle cancel workers so >=2 stay 100% free!
+                    cancel_budget = self.api.CANCEL_WORKERS if no_active else (2 if no_cancel_busy else 0)
                     with contextlib.suppress(Exception):
                         await self.api.warm_hot_pools(
                             probe_path,
                             min_idle_s=min_idle,
-                            include_cancel=can_warm_cancel,
+                            include_cancel=cancel_budget > 0,
+                            cancel_budget=cancel_budget,
                         )
 
         # 3) Quiet-tail manual SQLite WAL PASSIVE checkpoint (moves EBS fsync completely off hot trading period)

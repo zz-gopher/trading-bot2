@@ -1625,14 +1625,17 @@ class TestAuditRegressionGuards(unittest.TestCase):
 
     def test_idle_session_recycle_and_unknown_order_404_fast_self_heal(self) -> None:
         from predict_client import PredictApi
-        # 1) Thread-local Keep-Alive session idle >= 45s MUST proactively recycle to avoid half-open 12s ReadTimeout!
+        # 1) Hot-path _get_session() MUST keep warm session even after >= 45s idle (no self-inflicted TLS
+        #    handshake during urgent cancel); only _reset_session() recycles on real transport/timeout error!
         api = PredictApi("https://api.predict.fun/v1", api_key="k")
         try:
             s1 = api._get_session()
             if s1 is not None:
                 api._tls.last_used -= (api.SESSION_MAX_IDLE_S + 5.0)
                 s2 = api._get_session()
-                self.assertIsNot(s1, s2)
+                self.assertIs(s1, s2)
+                s3 = api._reset_session()
+                self.assertIsNot(s1, s3)
         finally:
             api.close()
 
@@ -2069,8 +2072,9 @@ class TestAuditRegressionGuards(unittest.TestCase):
 
         async def _run() -> None:
             api = PredictApi("https://api.predict.fun/v1", api_key="k")
-            self.assertEqual(api.CANCEL_WORKERS, 2)
+            self.assertEqual(api.CANCEL_WORKERS, 4)
             self.assertEqual(api.WRITE_WORKERS, 3)
+            self.assertEqual(api.WARM_IDLE_S, 15.0)
 
             calls: list[tuple[str, Any]] = []
             orig_http = pc._http_sync
@@ -2099,14 +2103,14 @@ class TestAuditRegressionGuards(unittest.TestCase):
                 self.assertEqual(w0, api.WRITE_WORKERS)
                 self.assertEqual(len(calls), 3)
 
-                # 1) include_cancel=True warms remaining 2 cold _cancel_pool workers (3 write workers already warm!)
+                # 1) include_cancel=True warms remaining 4 cold _cancel_pool workers (3 write workers already warm!)
                 w1 = await api.warm_hot_pools("/markets/123", include_cancel=True)
                 self.assertEqual(w1, api.CANCEL_WORKERS)
                 n_after_first = len(calls)
-                self.assertEqual(n_after_first, 5)
-                self.assertTrue(all(u.endswith("/markets/123") and ct == 1.0 for u, ct in calls))
+                self.assertEqual(n_after_first, 7)
+                self.assertTrue(all(u.endswith("/markets/123") and ct == 0.5 for u, ct in calls))
 
-                # 2) Immediately warm again -> all 5 workers are already <18s warm -> 0 extra HTTP!
+                # 2) Immediately warm again -> all 7 workers are already <15s warm -> 0 extra HTTP!
                 w2 = await api.warm_hot_pools("/markets/123")
                 self.assertEqual(w2, 0)
                 self.assertEqual(len(calls), n_after_first)
@@ -2117,7 +2121,7 @@ class TestAuditRegressionGuards(unittest.TestCase):
                 self.assertEqual(w3, 0)
                 self.assertEqual(len(calls), n_after_first)
 
-                # 4) Bot-level guard: active orders suppress include_cancel; elapsed_s=6.0s is NOT pre_open!
+                # 4) Bot-level guard: idle warms all 4; active order leaves >=2 free (budget=2); inflight cancel=0!
                 with tempfile.TemporaryDirectory() as td:
                     cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
                     bot = V5ELiveBot(cfg)
@@ -2135,27 +2139,37 @@ class TestAuditRegressionGuards(unittest.TestCase):
                             start_price=60_000.0, resolved_outcome=None, fetched_ms=t0,
                         )
                         bot.windows["BTC-15M"] = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug, meta=meta)
-                        warm_seen: list[tuple[str, float | None, bool]] = []
+                        warm_seen: list[tuple[str, float | None, bool, int | None]] = []
 
                         async def _spy_warm(
-                            probe_path: str, *, min_idle_s: float | None = None, include_cancel: bool = True
+                            probe_path: str,
+                            *,
+                            min_idle_s: float | None = None,
+                            include_cancel: bool = True,
+                            cancel_budget: int | None = None,
                         ) -> int:
-                            warm_seen.append((probe_path, min_idle_s, include_cancel))
+                            warm_seen.append((probe_path, min_idle_s, include_cancel, cancel_budget))
                             return 0
 
                         bot.api.warm_hot_pools = _spy_warm  # type: ignore[method-assign]
-                        # (a) Pre-open quiet (elapsed=3s < 4.5s), 0 active orders -> min_idle=12.0, include_cancel=True
+                        # (a) Pre-open quiet (elapsed=3s < 4.5s), 0 active orders -> min_idle=10.0, budget=4
                         bot.now_ms = lambda: st_ms + 3_000  # type: ignore[method-assign]
                         bot._last_pool_warm_mono = 0.0
                         await bot._maintain_live_infra()
-                        self.assertEqual(warm_seen[-1], ("/markets/m-btc", 12.0, True))
+                        self.assertEqual(warm_seen[-1], ("/markets/m-btc", 10.0, True, 4))
 
-                        # (b) Trading active (elapsed=6s >= 4.5s) + active order -> min_idle=18.0, include_cancel=False!
+                        # (b) Trading active (elapsed=6s >= 4.5s) + resting order -> min_idle=15.0, budget=2 (2 free!)
                         bot.now_ms = lambda: st_ms + 6_000  # type: ignore[method-assign]
                         bot._active_order_keys.add("BTC-15M")
                         bot._last_pool_warm_mono = 0.0
                         await bot._maintain_live_infra()
-                        self.assertEqual(warm_seen[-1], ("/markets/m-btc", bot.api.WARM_IDLE_S, False))
+                        self.assertEqual(warm_seen[-1], ("/markets/m-btc", bot.api.WARM_IDLE_S, True, 2))
+
+                        # (c) Cancel actively in flight -> include_cancel=False, budget=0!
+                        bot._cancelling_oids.add("oid-busy")
+                        bot._last_pool_warm_mono = 0.0
+                        await bot._maintain_live_infra()
+                        self.assertEqual(warm_seen[-1], ("/markets/m-btc", bot.api.WARM_IDLE_S, False, 0))
                     finally:
                         bot.close()
             finally:
@@ -2289,14 +2303,14 @@ class TestAuditRegressionGuards(unittest.TestCase):
             def close(self) -> None:
                 pass
 
-        # 1) remove_orders: (1.0, 1.5) timeout + 1x automatic retry after session reset on ReadTimeout!
+        # 1) remove_orders: (0.35, 0.45) timeout + 1x automatic retry after session reset on ReadTimeout!
         async def _run() -> None:
             api = PredictApi("https://api.predict.fun/v1", api_key="k")
             api.jwt = "valid.jwt.tok"
             api.jwt_exp = int(time.time()) + 3600
             try:
                 outcomes_rm: list[Any] = [
-                    TimeoutError("HTTPSConnectionPool: Read timed out. (read timeout=1.5)"),
+                    TimeoutError("HTTPSConnectionPool: Read timed out. (read timeout=0.45)"),
                     _FakeResp('{"success":true,"data":{"removed":["oid-9"],"noop":[]}}'),
                 ]
                 sess_rm = _FakeSess(outcomes_rm)
@@ -2316,12 +2330,12 @@ class TestAuditRegressionGuards(unittest.TestCase):
                 self.assertEqual(ans["removed"], ["oid-9"])
                 self.assertEqual(resets_rm, 1)
                 self.assertEqual(len(sess_rm.calls), 2)
-                self.assertEqual(sess_rm.calls[0][2], (1.0, 1.5))
-                self.assertEqual(sess_rm.calls[1][2], (1.0, 1.5))
+                self.assertEqual(sess_rm.calls[0][2], (0.35, 0.45))
+                self.assertEqual(sess_rm.calls[1][2], (0.35, 0.45))
 
-                # 2) create_order: (1.5, 4.0) timeout and MUST NOT retry on TimeoutError!
+                # 2) create_order: (0.40, 1.0) timeout and MUST NOT retry on TimeoutError!
                 outcomes_cr: list[Any] = [
-                    TimeoutError("HTTPSConnectionPool: Read timed out. (read timeout=4.0)"),
+                    TimeoutError("HTTPSConnectionPool: Read timed out. (read timeout=1.0)"),
                     _FakeResp('{"success":true,"data":{"orderId":"should-not-run"}}'),
                 ]
                 sess_cr = _FakeSess(outcomes_cr)
@@ -2337,7 +2351,7 @@ class TestAuditRegressionGuards(unittest.TestCase):
                 with self.assertRaises(ApiError):
                     await api.create_order({"data": {}})
                 self.assertEqual(len(sess_cr.calls), 1)
-                self.assertEqual(sess_cr.calls[0][2], (1.5, 4.0))
+                self.assertEqual(sess_cr.calls[0][2], (0.40, 1.0))
                 self.assertEqual(resets_cr, 1)
 
                 # 3) Worker-thread before_send recheck: passes in _do() (call 1), aborts in _http_sync (call 2) -> 0 bytes sent!
@@ -2677,6 +2691,224 @@ class TestAuditRegressionGuards(unittest.TestCase):
                     html_txt = html_b.decode("utf-8")
                     self.assertIn('id="mktCards"', html_txt)
                     self.assertIn('id="btnToggleImprove"', html_txt)
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_hedged_cancel_race_reconcile_and_fast_retry_backoff(self) -> None:
+        import threading
+        import time
+        from predict_client import ApiError, PredictApi
+
+        class _FakeResp:
+            def __init__(self, text: str, status_code: int = 200):
+                self.text = text
+                self.status_code = status_code
+                self.headers: dict[str, str] = {}
+
+        async def _run() -> None:
+            api = PredictApi("https://api.predict.fun/v1", api_key="k")
+            api.jwt = "valid.jwt.tok"
+            api.jwt_exp = int(time.time()) + 3600
+            api.CANCEL_HEDGE_DELAY_S = 0.04
+            try:
+                # (a) Primary fast (< hedge delay): only 1 request fired, hedge never spawned!
+                fast_n = 0
+
+                class _FastSess:
+                    def request(self, *_a: Any, **_kw: Any) -> Any:
+                        nonlocal fast_n
+                        fast_n += 1
+                        return _FakeResp('{"success":true,"data":{"removed":["oid-fast"],"noop":[]}}')
+
+                api._get_session = lambda: _FastSess()  # type: ignore[method-assign]
+                api._reset_session = lambda: _FastSess()  # type: ignore[method-assign]
+                r_fast = await api.remove_orders(["oid-fast"])
+                self.assertEqual(r_fast["removed"], ["oid-fast"])
+                self.assertEqual(fast_n, 1)
+
+                # (b) Primary stalls & later times out, hedge wins fast -> returns in ~55ms,
+                #     AND losing primary resets dead socket without sending a wasted 3rd request!
+                lock = threading.Lock()
+                started: list[int] = []
+                resets = 0
+                primary_done = threading.Event()
+
+                class _StallThenWinSess:
+                    def request(self, *_a: Any, **_kw: Any) -> Any:
+                        with lock:
+                            idx = len(started)
+                            started.append(idx)
+                        if idx == 0:
+                            time.sleep(0.22)
+                            primary_done.set()
+                            raise TimeoutError("Read timed out")
+                        time.sleep(0.01)
+                        return _FakeResp('{"success":true,"data":{"removed":["oid-stall"],"noop":[]}}')
+
+                def _rst_stall() -> Any:
+                    nonlocal resets
+                    with lock:
+                        resets += 1
+                    return _StallThenWinSess()
+
+                api._get_session = lambda: _StallThenWinSess()  # type: ignore[method-assign]
+                api._reset_session = _rst_stall  # type: ignore[method-assign]
+                t0 = time.perf_counter()
+                r_stall = await api.remove_orders(["oid-stall"])
+                dt = time.perf_counter() - t0
+                self.assertEqual(r_stall["removed"], ["oid-stall"])
+                self.assertLess(dt, 0.16)  # Hedge rescued well before primary's 220ms stall!
+                self.assertTrue(primary_done.wait(timeout=1.0))
+                await asyncio.sleep(0.03)
+                # Primary reset its dead socket, and before_send aborted retry -> strictly 2 requests total!
+                self.assertEqual(resets, 1)
+                self.assertEqual(len(started), 2)
+
+                # (c) Primary genuinely slow (70ms), hedge slower (200ms) -> primary NOT killed, wins cleanly!
+                slow_lock = threading.Lock()
+                slow_seq = 0
+                hedge_finished = threading.Event()
+
+                class _SlowPrimaryWinsSess:
+                    def request(self, *_a: Any, **_kw: Any) -> Any:
+                        nonlocal slow_seq
+                        with slow_lock:
+                            my = slow_seq
+                            slow_seq += 1
+                        if my == 0:
+                            time.sleep(0.07)
+                            return _FakeResp('{"success":true,"data":{"removed":["oid-primary"],"noop":[]}}')
+                        time.sleep(0.18)
+                        hedge_finished.set()
+                        return _FakeResp('{"success":true,"data":{"removed":[],"noop":["oid-primary"]}}')
+
+                api._get_session = lambda: _SlowPrimaryWinsSess()  # type: ignore[method-assign]
+                api._reset_session = lambda: _SlowPrimaryWinsSess()  # type: ignore[method-assign]
+                r_slow = await api.remove_orders(["oid-primary"])
+                self.assertEqual(r_slow["removed"], ["oid-primary"])
+                self.assertEqual(r_slow["noop"], [])
+                self.assertTrue(hedge_finished.wait(timeout=1.0))
+
+                # (d) Definite 400 error on primary -> raises immediately WITHOUT launching hedge!
+                err_calls = 0
+
+                class _Err400Sess:
+                    def request(self, *_a: Any, **_kw: Any) -> Any:
+                        nonlocal err_calls
+                        err_calls += 1
+                        return _FakeResp('{"success":false,"message":"bad request"}', status_code=400)
+
+                api._get_session = lambda: _Err400Sess()  # type: ignore[method-assign]
+                api._reset_session = lambda: _Err400Sess()  # type: ignore[method-assign]
+                with self.assertRaises(ApiError) as ctx_400:
+                    await api.remove_orders(["oid-400"])
+                self.assertEqual(ctx_400.exception.status, 400)
+                self.assertEqual(err_calls, 1)
+
+                # (e) Fast transient HTTP 502 on primary -> immediately launches 2nd lane and succeeds!
+                flaky_n = 0
+
+                class _Flaky502Sess:
+                    def request(self, *_a: Any, **_kw: Any) -> Any:
+                        nonlocal flaky_n
+                        flaky_n += 1
+                        if flaky_n == 1:
+                            return _FakeResp("bad gateway", status_code=502)
+                        return _FakeResp('{"success":true,"data":{"removed":["oid-502"],"noop":[]}}')
+
+                api._get_session = lambda: _Flaky502Sess()  # type: ignore[method-assign]
+                api._reset_session = lambda: _Flaky502Sess()  # type: ignore[method-assign]
+                r_502 = await api.remove_orders(["oid-502"])
+                self.assertEqual(r_502["removed"], ["oid-502"])
+                self.assertEqual(flaky_n, 2)
+            finally:
+                api.close()
+
+            # (f) Bot-level: 25ms fast retry (first 3 fails) -> 150ms backoff (4th+ fail), cleared on success!
+            #     AND create_order timeout immediately reconciles via 0.45s get_order_by_hash even when unarmed!
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                bot.api.jwt = "valid.jwt.tok"
+                try:
+                    t_now = 1_700_000_500_000
+                    bot.now_ms = lambda: t_now  # type: ignore[method-assign]
+                    spec = ALL_SPECS["BTC-15M"]
+                    st_ms, en_ms = spec.current_window(t_now)
+                    slug = spec.slug_of(st_ms)
+                    ws = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug)
+                    ws.meta = MarketMeta(
+                        market_id="m-btc", slug=slug, condition_id="0x1", question="q",
+                        status="OPEN", trading_status="OPEN", fee_bps=200, neg_risk=False,
+                        yield_bearing=False, up_token="1", down_token="2", up_index_set=1,
+                        down_index_set=2, up_is_first=True, start_price=60_000.0,
+                        resolved_outcome=None, fetched_ms=t_now,
+                    )
+                    bot.windows["BTC-15M"] = ws
+                    bot.ledger.upsert_market(slug, "m-btc", "BTC-15M", "BTC", "15m", st_ms, en_ms, 60_000.0, True, t_now)
+
+                    # Fast retry backoff schedule: 25ms x3, then 150ms!
+                    oh_r = "0x" + "7" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_r, salt=77, mode="live", strategy=STRATEGY_ID, slug=slug,
+                        market_id="m-btc", spec_key="BTC-15M", asset="BTC", tf="15m", start_ms=st_ms,
+                        side="up", price=0.60, shares=2.5, notional_u=1.50, created_ms=t_now,
+                        expiry_ms=en_ms + 60_000, model_p_at_place=0.65, edge_at_place_c=5.0,
+                        placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh_r, order_id="oid-retry", status="cancelling", cancel_sent_ms=t_now, now_ms=t_now)
+                    self.assertEqual(bot._schedule_cancel_retry(oh_r, "BTC-15M"), 25)
+                    self.assertEqual(bot._schedule_cancel_retry(oh_r, "BTC-15M"), 25)
+                    self.assertEqual(bot._schedule_cancel_retry(oh_r, "BTC-15M"), 25)
+                    self.assertEqual(bot._schedule_cancel_retry(oh_r, "BTC-15M"), 150)
+
+                    # Before 150ms backoff expires -> step_keys does NOT fire retry; at +150ms -> fires!
+                    retry_seen: list[list[str]] = []
+
+                    async def _spy_retry(ids: list[str]) -> dict[str, list[str]]:
+                        retry_seen.append(list(ids))
+                        return {"removed": list(ids), "noop": []}
+
+                    bot.api.remove_orders = _spy_retry  # type: ignore[method-assign]
+                    t_now += 100
+                    await bot.step_keys(["BTC-15M"], allow_place=False, wait_submits=True)
+                    self.assertEqual(retry_seen, [])
+                    t_now += 55
+                    await bot.step_keys(["BTC-15M"], allow_place=False, wait_submits=True)
+                    self.assertEqual(retry_seen, [["oid-retry"]])
+                    self.assertNotIn(oh_r, bot._cancel_fail_counts)
+
+                    # Unarmed create_order timeout -> immediate 0.45s get_order_by_hash promotes unknown -> open!
+                    oh_to = "0x" + "8" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_to, salt=78, mode="live", strategy=STRATEGY_ID, slug=slug,
+                        market_id="m-btc", spec_key="BTC-15M", asset="BTC", tf="15m", start_ms=st_ms,
+                        side="up", price=0.60, shares=2.5, notional_u=1.50, created_ms=t_now,
+                        expiry_ms=en_ms + 60_000, model_p_at_place=0.65, edge_at_place_c=5.0,
+                        placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    reconcile_kw: list[dict[str, Any]] = []
+
+                    async def _to_create(_body: dict, **_kw: Any) -> dict[str, str]:
+                        raise ApiError("网络错误: Read timed out", status=0)
+
+                    async def _fast_get(_oh: str, **kw: Any) -> dict[str, Any]:
+                        reconcile_kw.append(dict(kw))
+                        return {"id": "oid-recovered", "hash": oh_to, "status": "OPEN", "amount": "2500000000000000000", "amountFilled": "0"}
+
+                    bot.api.create_order = _to_create  # type: ignore[method-assign]
+                    bot.api.get_order_by_hash = _fast_get  # type: ignore[method-assign]
+                    intent_stub = type("I", (), {"side": "up", "edge_c": 5.0})()
+                    meta_stub = {"price": 0.60, "shares": 2.5, "notional_usd": 1.50}
+                    await bot._submit_live_order((oh_to, {}, meta_stub, intent_stub, ws, t_now))  # type: ignore[arg-type]
+                    self.assertEqual(reconcile_kw, [{"priority": True, "timeout": 0.45, "connect_timeout": 0.35}])
+                    row_rec = bot.ledger.get_order(oh_to)
+                    assert row_rec is not None
+                    self.assertEqual(row_rec["status"], "open")
+                    self.assertEqual(row_rec["order_id"], "oid-recovered")
                 finally:
                     bot.close()
 
