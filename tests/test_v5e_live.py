@@ -2706,6 +2706,87 @@ class TestAuditRegressionGuards(unittest.TestCase):
                     html_txt = html_b.decode("utf-8")
                     self.assertIn('id="mktCards"', html_txt)
                     self.assertIn('id="btnToggleImprove"', html_txt)
+                    self.assertIn('id="lossCards"', html_txt)
+                    self.assertIn('id="customLossInput"', html_txt)
+                    self.assertIn('id="btnApplyLoss"', html_txt)
+                    self.assertIn('id="btnResetEnvLoss"', html_txt)
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_console_dynamic_loss_limit_card_bounds_and_stop_loss_guard(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MODE": "paper", "MAX_TOTAL_LOSS_USD": "50"})
+                bot = V5ELiveBot(cfg)
+                try:
+                    bot.refresh_console_snapshot()
+                    snap0 = bot.get_console_snapshot()
+                    self.assertAlmostEqual(snap0["risk"]["max_total_loss_usd"], 50.0)
+                    self.assertAlmostEqual(snap0["risk"]["env_max_total_loss_usd"], 50.0)
+
+                    # 1) Invalid inputs fail closed (out of range, bool, NaN/inf, non-numeric, missing)
+                    for bad_payload in (
+                        {"action": "set_max_loss"},
+                        {"action": "set_max_loss", "max_total_loss_usd": True},
+                        {"action": "set_max_loss", "max_total_loss_usd": 4.99},
+                        {"action": "set_max_loss", "max_total_loss_usd": 10000.01},
+                        {"action": "set_max_loss", "max_total_loss_usd": "abc"},
+                        {"action": "set_max_loss", "max_total_loss_usd": float("nan")},
+                        {"action": "set_max_loss", "max_total_loss_usd": float("inf")},
+                    ):
+                        res_bad = await bot.console_action(bad_payload)
+                        self.assertFalse(res_bad["ok"], f"should reject {bad_payload}")
+                    self.assertAlmostEqual(bot.cfg.max_total_loss_usd, 50.0)
+
+                    # 2) Valid preset & custom decimal updates take effect immediately and update snapshot
+                    r_preset = await bot.console_action({"action": "set_max_loss", "max_total_loss_usd": 200})
+                    self.assertTrue(r_preset["ok"], r_preset)
+                    self.assertAlmostEqual(bot.cfg.max_total_loss_usd, 200.0)
+                    self.assertAlmostEqual(bot.get_console_snapshot()["risk"]["max_total_loss_usd"], 200.0)
+                    self.assertAlmostEqual(bot.get_console_snapshot()["risk"]["env_max_total_loss_usd"], 50.0)
+
+                    r_custom = await bot.console_action({"action": "set_max_loss", "max_total_loss_usd": "75.5"})
+                    self.assertTrue(r_custom["ok"], r_custom)
+                    self.assertAlmostEqual(bot.cfg.max_total_loss_usd, 75.5)
+
+                    # 3) Lowering below or equal to already-realized loss is rejected safely (never self-bricks!)
+                    now_ms = 1_700_000_500_000
+                    st_ms, en_ms = ALL_SPECS["BTC-15M"].current_window(now_ms)
+                    slug = ALL_SPECS["BTC-15M"].slug_of(st_ms)
+                    bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+                    oh = "0x" + "77" * 32
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh, salt=1, mode="paper", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=50.0, notional_u=30.0,
+                        created_ms=now_ms - 5000, expiry_ms=en_ms + 60_000, model_p_at_place=0.63,
+                        edge_at_place_c=3.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.record_fill(
+                        order_hash=oh, order_id="p-1", mode="paper", strategy=STRATEGY_ID,
+                        slug=slug, spec_key="BTC-15M", asset="BTC", tf="15m", side="up",
+                        fill_ms=now_ms - 4000, shares=50.0, price=0.60, source="paper",
+                        place_rtt_ms=0, fill_book_mid=0.60, ctx_json="{}",
+                    )
+                    bot.ledger.settle_market(slug, "down", 49_900.0, official=True, now_ms=now_ms)  # realized PnL = -$30.00
+                    self.assertAlmostEqual(bot.ledger.cumulative_realized_pnl("paper"), -30.0, places=2)
+
+                    r_too_low = await bot.console_action({"action": "set_max_loss", "max_total_loss_usd": 30.0})
+                    self.assertFalse(r_too_low["ok"])
+                    self.assertFalse(bot.stop_loss_tripped)
+                    self.assertAlmostEqual(bot.cfg.max_total_loss_usd, 75.5)
+
+                    r_ok_above = await bot.console_action({"action": "set_max_loss", "max_total_loss_usd": 35.0})
+                    self.assertTrue(r_ok_above["ok"], r_ok_above)
+                    self.assertAlmostEqual(bot.cfg.max_total_loss_usd, 35.0)
+
+                    # 4) Once hard stop-loss is tripped, console CANNOT raise limit to bypass lock!
+                    bot.stop_loss_tripped = True
+                    r_locked = await bot.console_action({"action": "set_max_loss", "max_total_loss_usd": 500.0})
+                    self.assertFalse(r_locked["ok"])
+                    self.assertAlmostEqual(bot.cfg.max_total_loss_usd, 35.0)
                 finally:
                     bot.close()
 

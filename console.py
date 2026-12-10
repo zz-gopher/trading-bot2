@@ -267,7 +267,7 @@ button.warn{background:var(--warn-bg);color:var(--warn);border-color:var(--warn)
 button.bad{background:var(--bad-bg);color:var(--bad);border-color:var(--bad);font-weight:600}
 button.sm{padding:3px 8px;font-size:12px;border-radius:7px}
 button.lnk{border:none;background:none;color:var(--pri);padding:3px 6px;font-size:12.5px}
-input[type=password]{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text)}
+input[type=password],input[type=number]{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text)}
 .hd{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}.hd h2{margin:0}
 .kv{display:grid;grid-template-columns:7.5em 1fr;gap:4px 10px;font-size:13px;margin-top:8px}.kv .k{color:var(--muted)}
 .kv .v.ok{color:var(--ok)}.kv .v.bad{color:var(--bad)}.kv .v.warn{color:var(--warn)}
@@ -294,6 +294,14 @@ body.locked .main-area{display:none}
 .mkt-card .top{display:flex;justify-content:space-between;align-items:center;gap:6px}
 .mkt-card .title{font-weight:750;font-size:14px}
 .mkt-card .info{font-size:12px;color:var(--muted);min-height:18px}
+.loss-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(102px,1fr));gap:8px;margin-top:8px}
+.loss-card{border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:var(--bg);display:flex;flex-direction:column;align-items:flex-start;gap:3px;text-align:left;cursor:pointer;transition:border-color .15s,background .15s,opacity .15s}
+.loss-card:hover:not(:disabled){border-color:var(--pri);opacity:1}
+.loss-card.on{border-color:var(--pri);background:var(--card);box-shadow:inset 0 0 0 1px var(--pri)}
+.loss-card:disabled{opacity:.48;cursor:not-allowed}
+.loss-card .amt{font-weight:750;font-size:15px}
+.loss-card .tag{font-size:11.5px;color:var(--muted)}
+.loss-card .sub{font-size:11px;color:var(--muted)}
 </style></head>
 <body><div class="wrap">
 <header>
@@ -373,6 +381,20 @@ body.locked .main-area{display:none}
     </div>
 
     <div>
+      <section class="card">
+        <div class="hd">
+          <h2>总止损亏损额度 <span class="st pri num" id="lossLimitBadge">-$50.00</span></h2>
+          <span class="mut">实时热生效 · 重启按 .env 恢复</span>
+        </div>
+        <div class="mut" id="lossCustomNote">点击下方快捷卡片切换，或在底部自定义填入（$5 ~ $10,000）</div>
+        <div class="loss-grid" id="lossCards"></div>
+        <div class="row" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--line)">
+          <input type="number" id="customLossInput" min="5" max="10000" step="any" placeholder="自定义亏损额度 (5 ~ 10000 U)" style="flex:1;min-width:165px">
+          <button id="btnApplyLoss" class="sm pri">应用自定义</button>
+          <button id="btnResetEnvLoss" class="sm">恢复 .env 默认</button>
+        </div>
+      </section>
+
       <section class="card">
         <div class="hd"><h2>微仓风控笼子 (只读)</h2><span class="st pri">策略与影子盘 1:1 锁定</span></div>
         <div class="kv" id="riskKv"></div>
@@ -523,8 +545,9 @@ function renderState() {
   const up = Number(state.uptime_s || 0);
   $("uptime").textContent = `已运行 ${Math.floor(up/3600)}h ${Math.floor((up%3600)/60)}m`;
 
+  const maxLoss = Number(rk.max_total_loss_usd || 50);
   let badgeText = "运行中", badgeCls = "st ok";
-  if (state.stop_loss_tripped) { badgeText = "🛑 50U总止损已停机锁定"; badgeCls = "st bad"; }
+  if (state.stop_loss_tripped) { badgeText = `🛑 ${maxLoss.toFixed(0)}U总止损已停机锁定`; badgeCls = "st bad"; }
   else if (state.draining) { badgeText = state.drain_ready ? "🔄 已排空(可安全更新)" : "🔄 正在排空挂单…"; badgeCls = "st warn"; }
   else if (state.paused) { badgeText = "⏸ 已暂停开新仓"; badgeCls = "st warn"; }
   $("runBadge").textContent = badgeText;
@@ -560,10 +583,9 @@ function renderState() {
   if (ac.usdt_u != null) bar.append(chip("USDT", "$" + Number(ac.usdt_u).toFixed(2)));
   if (ac.bnb_text) bar.append(chip("BNB", ac.bnb_text));
 
-  const maxLoss = Number(rk.max_total_loss_usd || 50);
   const lossUsed = Math.max(0, -cpnl);
   const pct = Math.min(100, (lossUsed / Math.max(1, maxLoss)) * 100);
-  $("slText").textContent = `已结 ${money(cpnl)} ｜ 已用止损额度 $${lossUsed.toFixed(2)} / $${maxLoss.toFixed(0)} (${pct.toFixed(1)}%)`;
+  $("slText").textContent = `已结 ${money(cpnl)} ｜ 已用止损额度 $${lossUsed.toFixed(2)} / $${maxLoss.toFixed(2)} (${pct.toFixed(1)}%)`;
   const slBar = $("slBar");
   slBar.style.width = pct.toFixed(1) + "%";
   slBar.className = pct >= 75 ? "bad" : (pct >= 40 ? "warn" : "");
@@ -607,9 +629,101 @@ function renderState() {
   const impTxt = state.require_top_improve ? "仅+1¢抢新队首" : (state.allow_bid2_preposition ? "模型主导+买二占坑" : "模型主导(买一/+1¢抢队首)");
   addKv(rkv, "当前策略规则", `模型主导(margin=1.5¢ · 主动追新队首 · 钱包WS拒单秒退) · 模型-中价≤5.0¢ · ${impTxt} · IV/σ≤1.60 · left≥120s`);
 
+  renderLossCards();
   renderMarketCards();
   renderMarkets();
   renderOrders();
+}
+
+const LOSS_PRESETS = [
+  { v: 20, t: "超保守试跑" },
+  { v: 50, t: "默认微仓" },
+  { v: 100, t: "常规小额" },
+  { v: 200, t: "进阶试盘" },
+  { v: 500, t: "放量阶段" },
+  { v: 1000, t: "高额上限" },
+];
+
+async function applyMaxLoss(val, label) {
+  const rk = (state && state.risk) || {};
+  const cur = Number(rk.max_total_loss_usd || 50);
+  const cpnl = Number(((state && state.metrics) || {}).cum_realized_pnl || 0);
+  const used = Math.max(0, -cpnl);
+  if (!Number.isFinite(val) || val < 5 || val > 10000) {
+    toast("亏损额度必须在 $5 ~ $10000 之间", false);
+    return false;
+  }
+  const v2 = Math.round(val * 100) / 100;
+  if (used >= v2) {
+    toast(`新额度 $${v2.toFixed(2)} 必须大于当前已用亏损 $${used.toFixed(2)}`, false);
+    return false;
+  }
+  const rem = Math.max(0, v2 - used);
+  const tag = label ? ` (${label})` : "";
+  if (!confirm(`确认将总止损亏损额度从 -$${cur.toFixed(2)} 调整为 -$${v2.toFixed(2)}${tag}？\n当前已用止损 $${used.toFixed(2)}，调整后剩余安全垫 $${rem.toFixed(2)}。\n（实时热生效，重启按 .env 恢复）`)) {
+    return false;
+  }
+  return await sendAction({ action: "set_max_loss", max_total_loss_usd: v2 }, true);
+}
+
+function renderLossCards() {
+  const box = $("lossCards");
+  if (!box) return;
+  const rk = (state && state.risk) || {};
+  const m = (state && state.metrics) || {};
+  const cur = Number(rk.max_total_loss_usd || 50);
+  const envDef = Number(rk.env_max_total_loss_usd || cur);
+  const cpnl = Number(m.cum_realized_pnl || 0);
+  const used = Math.max(0, -cpnl);
+  const locked = !!(state && state.stop_loss_tripped);
+  const isPreset = LOSS_PRESETS.some(p => Math.abs(cur - p.v) < 0.005);
+
+  const badge = $("lossLimitBadge");
+  if (badge) {
+    badge.textContent = `-$${cur.toFixed(2)}`;
+    badge.className = "st num " + (locked ? "bad" : (Math.abs(cur - envDef) >= 0.005 ? "warn" : "pri"));
+  }
+  const note = $("lossCustomNote");
+  if (note) {
+    if (locked) {
+      note.textContent = "已触发硬停机锁定，控制台不可调整额度（请使用 CLI --reset-stop-loss 解锁）";
+    } else if (!isPreset) {
+      note.textContent = `当前为自定义额度 -$${cur.toFixed(2)}（.env 默认 -$${envDef.toFixed(2)} · 剩余安全垫 $${Math.max(0, cur - used).toFixed(2)}）`;
+    } else {
+      note.textContent = `点击卡片快捷切换或自定义填入（.env 默认 -$${envDef.toFixed(2)} · 剩余安全垫 $${Math.max(0, cur - used).toFixed(2)}）`;
+    }
+  }
+
+  const nodes = [];
+  for (const p of LOSS_PRESETS) {
+    const isOn = Math.abs(cur - p.v) < 0.005;
+    const tooLow = used >= p.v;
+    const card = el("button", "loss-card" + (isOn ? " on" : ""));
+    card.type = "button";
+    card.append(
+      el("span", "amt num", `$${p.v}`),
+      el("span", "tag", isOn ? "✓ 当前生效" : p.t),
+      el("span", "sub num", tooLow ? "低于已用亏损" : `余 $${Math.max(0, p.v - used).toFixed(0)}`),
+    );
+    if (locked || tooLow) {
+      card.disabled = true;
+      card.title = locked ? "已触发硬停机锁定" : `已用亏损 $${used.toFixed(2)} >= $${p.v}`;
+    } else if (!isOn) {
+      card.addEventListener("click", () => applyMaxLoss(p.v, p.t));
+    }
+    nodes.push(card);
+  }
+  box.replaceChildren(...nodes);
+
+  const btnApply = $("btnApplyLoss");
+  const inp = $("customLossInput");
+  if (btnApply) btnApply.disabled = locked;
+  if (inp) inp.disabled = locked;
+  const btnDef = $("btnResetEnvLoss");
+  if (btnDef) {
+    btnDef.textContent = `恢复 .env 默认 ($${envDef.toFixed(0)})`;
+    btnDef.disabled = locked || Math.abs(cur - envDef) < 0.005 || used >= envDef;
+  }
 }
 
 function renderMarketCards() {
@@ -851,6 +965,20 @@ $("btnToggleImprove").addEventListener("click", () => {
 $("btnToggleBid2").addEventListener("click", () => {
   const cur = !!(state && state.allow_bid2_preposition);
   sendAction({ action: "set_markets", allow_bid2_preposition: !cur }, true);
+});
+async function submitCustomLoss() {
+  const inp = $("customLossInput");
+  if (!inp) return;
+  const raw = inp.value.trim();
+  if (!raw) { toast("请输入自定义亏损额度 (5 ~ 10000)", false); inp.focus(); return; }
+  const ok = await applyMaxLoss(Number(raw), "自定义");
+  if (ok) inp.value = "";
+}
+$("btnApplyLoss").addEventListener("click", submitCustomLoss);
+$("customLossInput").addEventListener("keydown", e => { if (e.key === "Enter") submitCustomLoss(); });
+$("btnResetEnvLoss").addEventListener("click", () => {
+  const envDef = Number(((state && state.risk) || {}).env_max_total_loss_usd || 50);
+  applyMaxLoss(envDef, ".env 默认");
 });
 
 let exporting = false;

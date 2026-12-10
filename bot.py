@@ -246,6 +246,7 @@ class V5ELiveBot:
         self._paper_seq: int = 0
 
         self._started_ms = self.now_ms()
+        self._env_max_total_loss_usd: float = float(cfg.max_total_loss_usd)
         self.paused: bool = False
         self.pause_reason: str = ""
         self.draining: bool = False
@@ -868,11 +869,11 @@ class V5ELiveBot:
         }
         write_stop_loss_lock(self.cfg.stop_loss_lock_path, lock_payload)
         LOG.critical(
-            "🛑 [50U 总止损硬停机触发] %s | 累计已实现=%+.2fU <= -%.2fU | 已写入锁定文件 %s，立即全撤挂单并以 exit 0 停机！",
-            reason, cum_pnl, self.cfg.max_total_loss_usd, self.cfg.stop_loss_lock_path,
+            "🛑 [%.0fU 总止损硬停机触发] %s | 累计已实现=%+.2fU <= -%.2fU | 已写入锁定文件 %s，立即全撤挂单并以 exit 0 停机！",
+            self.cfg.max_total_loss_usd, reason, cum_pnl, self.cfg.max_total_loss_usd, self.cfg.stop_loss_lock_path,
         )
         with contextlib.suppress(Exception):
-            await self.cancel_all_open(f"50U总止损停机撤单({cum_pnl:+.2f}U)")
+            await self.cancel_all_open(f"{self.cfg.max_total_loss_usd:.0f}U总止损停机撤单({cum_pnl:+.2f}U)")
         if self.mode == "live":
             with contextlib.suppress(Exception):
                 await self.cleanup_startup_orphan_orders()
@@ -2713,6 +2714,7 @@ class V5ELiveBot:
                 "max_slot_risk_usd": self.cfg.max_slot_risk_usd,
                 "max_open_usd": self.cfg.max_open_usd,
                 "max_total_loss_usd": self.cfg.max_total_loss_usd,
+                "env_max_total_loss_usd": self._env_max_total_loss_usd,
             },
             "account": dict(self._last_chain_info),
             "auto_redeem_enabled": bool(self.cfg.live_redeem_enabled),
@@ -2749,7 +2751,10 @@ class V5ELiveBot:
 
             if action == "resume":
                 if self.stop_loss_tripped:
-                    return {"ok": False, "message": "已触发 50U 总止损锁定，必须通过 CLI --reset-stop-loss 人工解锁"}
+                    return {
+                        "ok": False,
+                        "message": f"已触发 {self.cfg.max_total_loss_usd:.0f}U 总止损锁定，必须通过 CLI --reset-stop-loss 人工解锁",
+                    }
                 self.paused = False
                 self.draining = False
                 self.pause_reason = ""
@@ -2938,6 +2943,47 @@ class V5ELiveBot:
                     "active_markets": list(new_mkts),
                     "require_top_improve": new_rti,
                     "allow_bid2_preposition": new_b2,
+                }
+
+            if action == "set_max_loss":
+                if self.stop_loss_tripped:
+                    return {
+                        "ok": False,
+                        "message": "已触发总止损硬停机锁定，须先排查并用 CLI --reset-stop-loss 解锁，不能在控制台直接修改额度",
+                    }
+                raw_val = data.get("max_total_loss_usd")
+                if raw_val is None:
+                    raw_val = data.get("loss_limit")
+                if raw_val is None or isinstance(raw_val, bool):
+                    return {"ok": False, "message": "请填入有效的亏损额度数值 (5 ~ 10000 U)"}
+                try:
+                    new_loss = round(float(raw_val), 2)
+                except (TypeError, ValueError):
+                    return {"ok": False, "message": f"亏损额度格式无效: {raw_val!r}"}
+                if (not math.isfinite(new_loss)) or new_loss < 5.0 or new_loss > 10_000.0:
+                    return {"ok": False, "message": f"亏损额度必须在 $5.00 ~ $10000.00 之间（收到 {raw_val!r}）"}
+                async with self.decision_lock:
+                    cum_pnl = self.ledger.cumulative_realized_pnl(self.mode)
+                    if cum_pnl <= -new_loss:
+                        return {
+                            "ok": False,
+                            "message": (
+                                f"当前累计已实现为 {cum_pnl:+.2f}U（已用止损 ${abs(cum_pnl):.2f}），"
+                                f"新额度 ${new_loss:.2f} 必须大于当前已用亏损"
+                            ),
+                        }
+                    old_loss = float(self.cfg.max_total_loss_usd)
+                    self.cfg = replace(self.cfg, max_total_loss_usd=new_loss)
+                    for sp in self.specs:
+                        self.dirty_keys.add(sp.key)
+                self.express_event.set()
+                self.refresh_console_snapshot()
+                LOG.info("[控制台动态配置] max_total_loss_usd: $%.2f -> $%.2f (env默认 $%.2f)", old_loss, new_loss, self._env_max_total_loss_usd)
+                return {
+                    "ok": True,
+                    "message": f"总止损额度已热更新：-${old_loss:.2f} → -${new_loss:.2f}（重启按 .env 默认 ${self._env_max_total_loss_usd:.2f} 恢复）",
+                    "max_total_loss_usd": new_loss,
+                    "env_max_total_loss_usd": self._env_max_total_loss_usd,
                 }
 
             if action == "redeem":
