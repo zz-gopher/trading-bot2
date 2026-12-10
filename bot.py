@@ -226,6 +226,7 @@ class V5ELiveBot:
         self._inflight_submit_hashes: set[str] = set()
         self._cancelling_oids: set[str] = set()
         self._cancelling_hashes: set[str] = set()
+        self._hash_cancelled_hashes: set[str] = set()
         self._cancel_on_submit: dict[str, tuple[str, str]] = {}
         self._cancel_fail_counts: dict[str, int] = {}
         self._cancel_retry_after_ms: dict[str, int] = {}
@@ -876,6 +877,7 @@ class V5ELiveBot:
             place_rtt = max(0, t_done - t_req)
             db_row = self.ledger.get_order(oh_low)
             cur_st = str(db_row["status"]) if db_row is not None else "prepared"
+            was_hash_cancelled = oh_low in self._hash_cancelled_hashes
             if cur_st == "prepared":
                 self.ledger.update_order(
                     oh_low, order_id=oid, status="open", place_rtt_ms=place_rtt, active_ms=t_done,
@@ -886,6 +888,15 @@ class V5ELiveBot:
             if cur_st in TERMINAL_ORDER_STATUSES:
                 # Wallet WS already finalized this order (e.g. async rejectedPostOnly arrived ahead of HTTP 201)!
                 self._cancel_on_submit.pop(oh_low, None)
+                return
+            if was_hash_cancelled or cur_st == "cancelled_pending_check":
+                # Shot 1 (POST /orders/remove-by-hash) already killed this order before POST /orders returned 201!
+                self._cancel_on_submit.pop(oh_low, None)
+                LOG.info(
+                    "[LIVE 挂单(在途已哈希抢撤)] #%s %s 买%s %.4f份 @ %.0f¢ ($%.2f | %dms)",
+                    oid, ws.spec.key, intent.side.upper(), meta["shares"], meta["price"] * 100,
+                    meta["notional_usd"], place_rtt,
+                )
                 return
             p_bid = getattr(intent, "placed_bid", None)
             if p_bid is not None and meta["price"] > float(p_bid) + 1e-4:
@@ -951,7 +962,12 @@ class V5ELiveBot:
             LOG.info("[LIVE 挂单被拒] %s %s @ %.0f¢: %s", ws.spec.key, intent.side.upper(), meta["price"] * 100, err)
         except Exception as err:
             armed = self._cancel_on_submit.pop(oh_low, None)
+            was_hash_cancelled = oh_low in self._hash_cancelled_hashes
             db_row = self.ledger.get_order(oh_low)
+            if was_hash_cancelled or (
+                db_row is not None and str(db_row["status"]) in (TERMINAL_ORDER_STATUSES | {"cancelled_pending_check"})
+            ):
+                return
             if db_row is not None and (db_row.get("order_id") or str(db_row["status"]) not in ("prepared", "cancelling")):
                 if armed and db_row.get("order_id") and str(db_row["status"]) in ("open", "cancelling", "unknown"):
                     await self._cancel_single_live_oid(db_row, armed[0], f"{armed[1]}(异常补撤)", self.now_ms())
@@ -962,6 +978,12 @@ class V5ELiveBot:
             # huice 1.150.0 rule: HTTP 409 / network timeout MUST stay `unknown` & hold risk cap until reconciled!
             self.ledger.update_order(oh_low, status="unknown", error=str(err), event="unknown", now_ms=t_err)
             LOG.warning("[LIVE 挂单状态未知/保留风控占用] %s hash=%s: %s", ws.spec.key, oh_low[:12], err)
+            if armed is not None and db_row is not None:
+                ok_h = await self._cancel_single_live_hash(
+                    db_row, armed[0], f"{armed[1]}(超时哈希撤)", self.now_ms(), is_inflight=False
+                )
+                if ok_h:
+                    return
             if armed is not None or self.api.jwt or self.wallet is not None:
                 try:
                     row = await self.api.get_order_by_hash(
@@ -990,6 +1012,7 @@ class V5ELiveBot:
                         self.express_event.set()
         finally:
             self._inflight_submit_hashes.discard(oh_low)
+            self._hash_cancelled_hashes.discard(oh_low)
 
     async def _submit_live_batch(
         self, prepared_batch: list[tuple[str, dict[str, Any], dict[str, float], EntryIntent, WindowState, int]]
@@ -1003,6 +1026,7 @@ class V5ELiveBot:
             for p in prepared_batch:
                 oh = p[0].lower()
                 self._inflight_submit_hashes.discard(oh)
+                self._hash_cancelled_hashes.discard(oh)
                 self._cancel_on_submit.pop(oh, None)
             self._refresh_active_keys()
 
@@ -1203,6 +1227,88 @@ class V5ELiveBot:
         finally:
             self._cancelling_oids.discard(oid)
 
+    async def _cancel_single_live_hash(
+        self,
+        order: dict[str, Any],
+        source: str,
+        reason: str,
+        now_ms: int,
+        *,
+        ctx_cancel_json: str | None = None,
+        is_inflight: bool = False,
+        held: bool = False,
+    ) -> bool:
+        """Express hash-based cancel via POST /v1/orders/remove-by-hash (1-RTT kill before order_id is known).
+
+        Returns True ONLY when Predict positively confirms `removed` for this order hash.
+        Returns False silently on HTTP 400/404 (e.g. shot arrived ahead of POST /orders) or `noop`/network error,
+        NEVER clearing `_cancel_on_submit` so Shot 2 (`remove_orders([oid])`) remains armed as double-insurance.
+        """
+        ohash = str(order["order_hash"]).lower()
+        spec_key = str(order["spec_key"])
+        if not ohash:
+            return False
+        db_pre = self.ledger.get_order(ohash)
+        if db_pre is not None and str(db_pre.get("status") or "") in (TERMINAL_ORDER_STATUSES | {"cancelled_pending_check"}):
+            return True
+        if not held:
+            if ohash in self._cancelling_hashes:
+                return False
+            self._cancelling_hashes.add(ohash)
+        t_req = self.now_ms()
+        try:
+            ans = await self.api.remove_orders_by_hash([ohash])
+            removed_l = [str(x).lower() for x in (ans.get("removed") or [])]
+            if removed_l:
+                self._clear_cancel_retry(ohash)
+                t_done = self.now_ms()
+                rtt = max(0, t_done - t_req)
+                if is_inflight:
+                    self._hash_cancelled_hashes.add(ohash)
+                    self._cancel_on_submit.pop(ohash, None)
+                self._apply_cancel_cooldown(spec_key, t_req, t_done, source=source, was_noop=False)
+                db_row = self.ledger.get_order(ohash)
+                cur_st = str(db_row.get("status") or "") if db_row is not None else ""
+                if cur_st in (TERMINAL_ORDER_STATUSES | {"cancelled_pending_check"}):
+                    order["status"] = cur_st
+                    return True
+                tag_rsn = reason if ("哈希" in reason) else (f"{reason}(在途哈希抢撤)" if is_inflight else f"{reason}(哈希撤单)")
+                upd_kw: dict[str, Any] = dict(
+                    status="cancelled_pending_check",
+                    cancelled_ms=t_done,
+                    cancel_rtt_ms=rtt,
+                    cancel_source=source,
+                    cancel_reason=tag_rsn,
+                    ctx_cancel_json=ctx_cancel_json,
+                    event="cancelled",
+                    now_ms=t_done,
+                    reserve_pending_cancel=False,
+                )
+                if db_row is None or not db_row.get("cancel_sent_ms"):
+                    upd_kw["cancel_sent_ms"] = now_ms
+                if is_inflight:
+                    upd_kw["inflight_cancel"] = 1
+                self.ledger.update_order(ohash, **upd_kw)
+                order["status"] = "cancelled_pending_check"
+                order["cancelled_ms"] = t_done
+                LOG.info(
+                    "[LIVE 哈希抢撤确认] %s %s 买%s @ %.0f¢ (%dms) — %s",
+                    ohash[:12], spec_key, str(order["side"]).upper(),
+                    float(order["price"]) * 100, rtt, tag_rsn,
+                )
+                self._refresh_active_keys()
+                self._wake_requote(spec_key)
+                return True
+            LOG.debug("[LIVE 哈希抢撤未命中(noop/empty，保留二段保底)] %s %s: %s", ohash[:12], spec_key, ans)
+            return False
+        except Exception as err:
+            # Expected when Shot 1 arrives ahead of POST /orders (Predict returns HTTP 400 for not-yet-persisted hash).
+            LOG.debug("[LIVE 哈希抢撤未命中(保留二段保底)] %s %s: %s", ohash[:12], spec_key, err)
+            return False
+        finally:
+            if not held:
+                self._cancelling_hashes.discard(ohash)
+
     def _claim_live_cancels_memory(
         self, items: list[tuple[dict[str, Any], str, str, str | None]], now_ms: int
     ) -> tuple[
@@ -1247,6 +1353,9 @@ class V5ELiveBot:
                     self._cancel_on_submit[oh_c] = (src, rsn)
                     o["status"] = "cancelling"
                     o["cancel_sent_ms"] = now_ms
+                    if oh_c not in self._cancelling_hashes:
+                        self._cancelling_hashes.add(oh_c)
+                        reconcile_fast.append((dict(o), src, rsn, cjson))
                     db_updates.append((oh_c, src, f"{rsn}(在途即撤)", cjson, 1))
                 else:
                     if oh_c in self._cancelling_hashes:
@@ -1370,6 +1479,17 @@ class V5ELiveBot:
             if reconcile_fast:
                 async def _rec_no_oid(ord_row: dict[str, Any], src: str, rsn: str, cjson: str | None) -> None:
                     oh = str(ord_row["order_hash"]).lower()
+                    db_pre = self.ledger.get_order(oh)
+                    if db_pre is not None and str(db_pre.get("status") or "") in (TERMINAL_ORDER_STATUSES | {"cancelled_pending_check"}):
+                        return
+                    is_infl = oh in self._inflight_submit_hashes
+                    ok_h = await self._cancel_single_live_hash(
+                        ord_row, src, rsn, now_ms, ctx_cancel_json=cjson, is_inflight=is_infl, held=True
+                    )
+                    if ok_h or is_infl:
+                        # Shot 1 either confirmed `removed` (1-RTT kill!) OR was in-flight and missed early (e.g. HTTP 400):
+                        # keep `_cancel_on_submit[oh]` ARMED so Shot 2 (`remove_orders([oid])`) finishes on submit return!
+                        return
                     try:
                         row = await self.api.get_order_by_hash(
                             oh,

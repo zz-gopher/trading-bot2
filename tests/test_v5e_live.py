@@ -3187,5 +3187,298 @@ class TestAuditRegressionGuards(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestRemoveByHashDoubleInsurance(unittest.TestCase):
+    def test_remove_orders_by_hash_uses_express_cancel_lane_and_hedging(self) -> None:
+        async def _run() -> None:
+            import time
+            import predict_client as pc
+
+            api = pc.PredictApi("https://api.predict.fun/v1", api_key="k")
+            api.jwt = "fake.jwt.token"
+            api.jwt_exp = int(time.time()) + 3600
+            # Normal trading cooldown active — remove-by-hash MUST bypass it via Express cancel lane!
+            api.blocked_until = time.monotonic() + 30.0
+            api.CANCEL_HEDGE_DELAY_S = 0.04
+            try:
+                seen_calls: list[tuple[str, Any, float, Any]] = []
+                orig_http = pc._http_sync
+
+                # 1) Direct success: verify URL, official {"data": {"hashes": [...]}} body, and cancel timeouts
+                def _ok_http(
+                    url: str, payload: Any, timeout: float, headers: dict,
+                    allow_stale_retry: bool, get_sess: Any, reset_sess: Any,
+                    allow_timeout_retry: bool = False, connect_timeout: Any = None, before_send: Any = None,
+                ) -> str:
+                    seen_calls.append((url, payload, timeout, connect_timeout))
+                    return json.dumps({"success": True, "removed": ["0x" + "1" * 64], "noop": []})
+
+                pc._http_sync = _ok_http
+                try:
+                    ans = await api.remove_orders_by_hash(["0x" + "1" * 64])
+                finally:
+                    pc._http_sync = orig_http
+                self.assertEqual(ans["removed"], ["0x" + "1" * 64])
+                self.assertEqual(len(seen_calls), 1)
+                self.assertTrue(seen_calls[0][0].endswith("/orders/remove-by-hash"))
+                self.assertEqual(seen_calls[0][1], {"data": {"hashes": ["0x" + "1" * 64]}})
+                self.assertAlmostEqual(seen_calls[0][2], api.CANCEL_READ_TIMEOUT_S, places=3)
+                self.assertAlmostEqual(seen_calls[0][3], api.CANCEL_CONNECT_TIMEOUT_S, places=3)
+
+                # 2) HTTP 400 (not-yet-persisted hash): MUST NOT hedge (exactly 1 attempt, no cooldown set!)
+                attempts_400 = 0
+
+                def _http_400(*_a: Any, **_kw: Any) -> str:
+                    nonlocal attempts_400
+                    attempts_400 += 1
+                    raise ApiError("HTTP 400: hash not found", status=400)
+
+                pc._http_sync = _http_400
+                try:
+                    with self.assertRaises(ApiError) as cm:
+                        await api.remove_orders_by_hash(["0x" + "2" * 64])
+                    self.assertEqual(cm.exception.status, 400)
+                finally:
+                    pc._http_sync = orig_http
+                self.assertEqual(attempts_400, 1)
+                self.assertEqual(api.cooldown_left(is_cancel=True), 0.0)
+
+                # 3) Slow primary (>40ms) -> 2nd warm lane races and wins FIRST_COMPLETED!
+                race_n = 0
+
+                def _http_race(*_a: Any, **_kw: Any) -> str:
+                    nonlocal race_n
+                    race_n += 1
+                    cur = race_n
+                    if cur == 1:
+                        time.sleep(0.18)
+                        return json.dumps({"success": True, "removed": ["primary"], "noop": []})
+                    return json.dumps({"success": True, "removed": ["hedge"], "noop": []})
+
+                pc._http_sync = _http_race
+                try:
+                    ans_r = await api.remove_orders_by_hash(["0x" + "3" * 64])
+                finally:
+                    pc._http_sync = orig_http
+                self.assertEqual(ans_r["removed"], ["hedge"])
+                self.assertGreaterEqual(race_n, 2)
+            finally:
+                api.close()
+
+        asyncio.run(_run())
+
+    def test_inflight_cancel_double_insurance_shot1_wins_and_shot2_rescues(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                try:
+                    now_ms = bot.now_ms()
+                    spec = ALL_SPECS["BTC-15M"]
+                    st_ms, en_ms = spec.current_window(now_ms)
+                    slug = spec.slug_of(st_ms)
+                    ws = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug)
+                    bot.windows["BTC-15M"] = ws
+                    bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+
+                    from strategy_v5e import EntryIntent
+
+                    intent = EntryIntent(
+                        "BTC-15M", slug, "BTC", "15m", "up", 1, 0.60, 2.5, 1.50,
+                        0.63, 3.0, 0.60, 0.61, 0.0, 1.0, "{}",
+                    )
+                    meta = {"price": 0.60, "shares": 2.5, "notional_usd": 1.50, "salt": 301, "expiration": en_ms // 1000 + 60}
+
+                    # === Case A: Shot 1 (remove-by-hash) WINS while POST /orders is still awaiting ===
+                    oh1 = "0x" + "a1" * 32
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh1, salt=301, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms, expiry_ms=en_ms + 60_000, model_p_at_place=0.63,
+                        edge_at_place_c=3.0, placed_bid=0.60, placed_ask=0.61, ctx_place_json="{}",
+                    )
+                    in_create1 = asyncio.Event()
+                    release_create1 = asyncio.Event()
+                    hash_calls1: list[list[str]] = []
+                    oid_calls1: list[list[str]] = []
+
+                    async def _create1(_body: dict, **_kw: Any) -> dict[str, str]:
+                        in_create1.set()
+                        await release_create1.wait()
+                        return {"order_id": "oid-shot1-win", "hash": oh1, "code": "OK"}
+
+                    async def _rm_hash1(hashes: list[str]) -> dict[str, list[str]]:
+                        hash_calls1.append(list(hashes))
+                        return {"removed": list(hashes), "noop": []}
+
+                    async def _rm_oid1(ids: list[str]) -> dict[str, list[str]]:
+                        oid_calls1.append(list(ids))
+                        return {"removed": list(ids), "noop": []}
+
+                    bot.api.create_order = _create1  # type: ignore[method-assign]
+                    bot.api.remove_orders_by_hash = _rm_hash1  # type: ignore[method-assign]
+                    bot.api.remove_orders = _rm_oid1  # type: ignore[method-assign]
+
+                    sub_task1 = asyncio.create_task(bot._submit_live_order((oh1, {"data": {}}, meta, intent, ws, now_ms)))
+                    await asyncio.wait_for(in_create1.wait(), timeout=1.0)
+                    ord1 = bot.ledger.get_order(oh1)
+                    assert ord1 is not None
+                    # Shield triggers cancel WHILE POST /orders is still awaiting!
+                    await bot._cancel_live_orders_batch([(ord1, "spot_shield", "币安急跳", "{}")], now_ms + 20)
+                    self.assertEqual(hash_calls1, [[oh1]])
+                    r1_mid = bot.ledger.get_order(oh1)
+                    assert r1_mid is not None
+                    self.assertEqual(r1_mid["status"], "cancelled_pending_check")
+                    self.assertEqual(r1_mid["inflight_cancel"], 1)
+                    self.assertNotIn(oh1, bot._cancel_on_submit)
+
+                    # Now POST /orders finally returns 201: MUST store order_id, keep cancelled_pending_check, skip Shot 2!
+                    release_create1.set()
+                    await asyncio.wait_for(sub_task1, timeout=1.0)
+                    r1_end = bot.ledger.get_order(oh1)
+                    assert r1_end is not None
+                    self.assertEqual(r1_end["order_id"], "oid-shot1-win")
+                    self.assertEqual(r1_end["status"], "cancelled_pending_check")
+                    self.assertEqual(oid_calls1, [])
+                    self.assertNotIn(oh1, bot._hash_cancelled_hashes)
+
+                    # === Case B: Shot 1 arrives ahead of POST /orders (HTTP 400) -> Shot 2 rescues! ===
+                    oh2 = "0x" + "b2" * 32
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh2, salt=302, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms + 100, expiry_ms=en_ms + 60_000, model_p_at_place=0.63,
+                        edge_at_place_c=3.0, placed_bid=0.60, placed_ask=0.61, ctx_place_json="{}",
+                    )
+                    in_create2 = asyncio.Event()
+                    release_create2 = asyncio.Event()
+                    hash_calls2: list[list[str]] = []
+                    oid_calls2: list[list[str]] = []
+
+                    async def _create2(_body: dict, **_kw: Any) -> dict[str, str]:
+                        in_create2.set()
+                        await release_create2.wait()
+                        return {"order_id": "oid-shot2-rescue", "hash": oh2, "code": "OK"}
+
+                    async def _rm_hash2_400(hashes: list[str]) -> dict[str, list[str]]:
+                        hash_calls2.append(list(hashes))
+                        raise ApiError("HTTP 400: order does not exist yet", status=400)
+
+                    async def _rm_oid2(ids: list[str]) -> dict[str, list[str]]:
+                        oid_calls2.append(list(ids))
+                        return {"removed": list(ids), "noop": []}
+
+                    bot.api.create_order = _create2  # type: ignore[method-assign]
+                    bot.api.remove_orders_by_hash = _rm_hash2_400  # type: ignore[method-assign]
+                    bot.api.remove_orders = _rm_oid2  # type: ignore[method-assign]
+
+                    sub_task2 = asyncio.create_task(bot._submit_live_order((oh2, {"data": {}}, meta, intent, ws, now_ms + 100)))
+                    await asyncio.wait_for(in_create2.wait(), timeout=1.0)
+                    ord2 = bot.ledger.get_order(oh2)
+                    assert ord2 is not None
+                    await bot._cancel_live_orders_batch([(ord2, "xex_shield", "OKX急跳", "{}")], now_ms + 120)
+                    self.assertEqual(hash_calls2, [[oh2]])
+                    # Shot 1 got HTTP 400 -> `_cancel_on_submit[oh2]` MUST stay armed!
+                    self.assertIn(oh2, bot._cancel_on_submit)
+                    r2_mid = bot.ledger.get_order(oh2)
+                    assert r2_mid is not None
+                    self.assertEqual(r2_mid["status"], "cancelling")
+
+                    # Now POST /orders returns oid -> Shot 2 MUST immediately fire remove_orders([oid])!
+                    release_create2.set()
+                    await asyncio.wait_for(sub_task2, timeout=1.0)
+                    self.assertEqual(oid_calls2, [["oid-shot2-rescue"]])
+                    r2_end = bot.ledger.get_order(oh2)
+                    assert r2_end is not None
+                    self.assertEqual(r2_end["status"], "cancelled_pending_check")
+                    self.assertEqual(r2_end["inflight_cancel"], 1)
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_timeout_and_unknown_orders_kill_in_one_rtt_by_hash(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                try:
+                    now_ms = bot.now_ms()
+                    spec = ALL_SPECS["BTC-15M"]
+                    st_ms, en_ms = spec.current_window(now_ms)
+                    slug = spec.slug_of(st_ms)
+                    ws = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug)
+                    bot.windows["BTC-15M"] = ws
+                    bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+
+                    from strategy_v5e import EntryIntent
+
+                    intent = EntryIntent(
+                        "BTC-15M", slug, "BTC", "15m", "up", 1, 0.60, 2.5, 1.50,
+                        0.63, 3.0, 0.60, 0.61, 0.0, 1.0, "{}",
+                    )
+                    meta = {"price": 0.60, "shares": 2.5, "notional_usd": 1.50, "salt": 401, "expiration": en_ms // 1000 + 60}
+
+                    # Case A: create_order times out while armed -> remove_orders_by_hash kills in 1 RTT without get_order_by_hash!
+                    oh_to = "0x" + "c3" * 32
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_to, salt=401, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms, expiry_ms=en_ms + 60_000, model_p_at_place=0.63,
+                        edge_at_place_c=3.0, placed_bid=0.60, placed_ask=0.61, ctx_place_json="{}",
+                    )
+                    hash_calls: list[list[str]] = []
+                    get_calls: list[str] = []
+
+                    async def _timeout_create(_body: dict, **_kw: Any) -> dict[str, str]:
+                        bot._cancel_on_submit[oh_to] = ("spot_shield", "超时急撤")
+                        raise ApiError("网络错误: read timeout", status=0)
+
+                    async def _rm_hash_ok(hashes: list[str]) -> dict[str, list[str]]:
+                        hash_calls.append(list(hashes))
+                        return {"removed": list(hashes), "noop": []}
+
+                    async def _get_should_not_run(oh: str, **_kw: Any) -> dict | None:
+                        get_calls.append(oh)
+                        return None
+
+                    bot.api.create_order = _timeout_create  # type: ignore[method-assign]
+                    bot.api.remove_orders_by_hash = _rm_hash_ok  # type: ignore[method-assign]
+                    bot.api.get_order_by_hash = _get_should_not_run  # type: ignore[method-assign]
+                    await bot._submit_live_order((oh_to, {"data": {}}, meta, intent, ws, now_ms))
+                    self.assertEqual(hash_calls, [[oh_to]])
+                    self.assertEqual(get_calls, [])
+                    r_to = bot.ledger.get_order(oh_to)
+                    assert r_to is not None
+                    self.assertEqual(r_to["status"], "cancelled_pending_check")
+
+                    # Case B: Existing `unknown` order without oid -> _cancel_live_orders_batch kills via hash in 1 RTT!
+                    oh_unk = "0x" + "d4" * 32
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_unk, salt=402, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms + 50, expiry_ms=en_ms + 60_000, model_p_at_place=0.63,
+                        edge_at_place_c=3.0, placed_bid=0.60, placed_ask=0.61, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh_unk, status="unknown", now_ms=now_ms + 60)
+                    ord_unk = bot.ledger.get_order(oh_unk)
+                    assert ord_unk is not None
+                    await bot._cancel_live_orders_batch([(ord_unk, "book_shield", "抽梯快撤", "{}")], now_ms + 80)
+                    self.assertEqual(hash_calls, [[oh_to], [oh_unk]])
+                    self.assertEqual(get_calls, [])
+                    r_unk = bot.ledger.get_order(oh_unk)
+                    assert r_unk is not None
+                    self.assertEqual(r_unk["status"], "cancelled_pending_check")
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()

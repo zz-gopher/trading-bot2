@@ -741,6 +741,7 @@ class PredictApi:
     JWT_PROACTIVE_REFRESH_S = 600.0
     JWT_SOFT_REFRESH_S = 300.0
     JWT_CANCEL_HARD_MARGIN_S = 30.0
+    _CANCEL_PATHS: frozenset[str] = frozenset({"/orders/remove", "/orders/remove-by-hash"})
 
     def __init__(self, base: str, api_key: str = "", wallet: Wallet | None = None):
         self.base = base.rstrip("/")
@@ -926,7 +927,7 @@ class PredictApi:
         connect_timeout: float | None = None,
         bypass_cooldown: bool = False,
     ) -> Any:
-        is_cancel = path == "/orders/remove"
+        is_cancel = path in self._CANCEL_PATHS
         use_cancel_lane = is_cancel or bypass_cooldown
         left = self.cooldown_left(is_cancel=use_cancel_lane)
         if left > 0:
@@ -1063,7 +1064,7 @@ class PredictApi:
         before_send: Callable[[], str] | None = None,
         connect_timeout: float | None = None,
     ) -> Any:
-        is_cancel = path == "/orders/remove"
+        is_cancel = path in self._CANCEL_PATHS
         if is_cancel:
             await self.ensure_auth(is_cancel=True)
         else:
@@ -1241,10 +1242,7 @@ class PredictApi:
             return exc.status == 0 or exc.status >= 500
         return isinstance(exc, Exception)
 
-    async def remove_orders(self, ids: list[str]) -> dict[str, list[str]]:
-        if not ids:
-            return {"removed": [], "noop": []}
-        payload = {"data": {"ids": [str(i) for i in ids]}}
+    async def _remove_hedged(self, path: str, payload: dict[str, Any]) -> dict[str, list[str]]:
         # Only await auth upfront if JWT is missing or inside hard 30s margin so normal soft-window
         # background refresh never runs ahead of the primary cancel HTTP call.
         now_s = time.time()
@@ -1259,7 +1257,7 @@ class PredictApi:
         async def _send_once() -> dict[str, list[str]]:
             ans = await self.authed(
                 "POST",
-                "/orders/remove",
+                path,
                 payload,
                 timeout=self.CANCEL_READ_TIMEOUT_S,
                 priority=True,
@@ -1330,6 +1328,21 @@ class PredictApi:
                 hedge.cancel()
                 hedge.add_done_callback(_consume_loser)
             raise
+
+    async def remove_orders(self, ids: list[str]) -> dict[str, list[str]]:
+        if not ids:
+            return {"removed": [], "noop": []}
+        return await self._remove_hedged("/orders/remove", {"data": {"ids": [str(i) for i in ids]}})
+
+    async def remove_orders_by_hash(self, hashes: list[str]) -> dict[str, list[str]]:
+        """Official Predict.fun POST /v1/orders/remove-by-hash (1-RTT cancel without waiting for order_id).
+
+        Note: Predict rejects the entire batch with HTTP 400 if any hash does not exist on its engine yet,
+        so callers cancelling in-flight/unknown orders should pass a single hash `[order_hash]`.
+        """
+        if not hashes:
+            return {"removed": [], "noop": []}
+        return await self._remove_hedged("/orders/remove-by-hash", {"data": {"hashes": [str(h) for h in hashes]}})
 
     async def get_order_by_hash(
         self,
