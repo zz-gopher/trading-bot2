@@ -266,22 +266,65 @@ def limit_order_amounts(is_buy: bool, price: float, shares: float) -> dict[str, 
     }
 
 
+_ETH_DEPS_CACHE: tuple[Any, ...] | None = None
+
+
 def _eth_deps() -> Any:
+    global _ETH_DEPS_CACHE
+    if _ETH_DEPS_CACHE is not None:
+        return _ETH_DEPS_CACHE
     try:
         import eth_abi
         import eth_utils
         from eth_account import Account
-        from eth_account.messages import _hash_eip191_message, encode_defunct, encode_typed_data
+        from eth_account.messages import SignableMessage, _hash_eip191_message, encode_defunct, encode_typed_data
     except ImportError as exc:
         raise RuntimeError("实盘签名需要安装 eth-account：pip install -r requirements.txt") from exc
-    return Account, encode_defunct, encode_typed_data, _hash_eip191_message, eth_abi, eth_utils
+    _ETH_DEPS_CACHE = (Account, encode_defunct, encode_typed_data, _hash_eip191_message, eth_abi, eth_utils, SignableMessage)
+    return _ETH_DEPS_CACHE
+
+
+def _eip712_u256(val: int | str) -> bytes:
+    iv = int(val)
+    if iv < 0:
+        raise ValueError(f"EIP-712 uint 不能为负: {val!r}")
+    return iv.to_bytes(32, "big")
+
+
+def _eip712_addr(addr: str) -> bytes:
+    s = str(addr).strip()
+    if s.startswith(("0x", "0X")):
+        s = s[2:]
+    raw = bytes.fromhex(s)
+    if len(raw) != 20:
+        raise ValueError(f"非法以太坊地址长度: {addr!r}")
+    return b"\x00" * 12 + raw
+
+
+def _encode_order_struct_payload(order_typehash: bytes, order: Mapping[str, Any]) -> bytes:
+    """Exact EIP-712 ABI encoding for Predict CTF Exchange `Order` (all 12 fields are fixed 32-byte static words)."""
+    return b"".join((
+        order_typehash,
+        _eip712_u256(order["salt"]),
+        _eip712_addr(order["maker"]),
+        _eip712_addr(order["signer"]),
+        _eip712_addr(order["taker"]),
+        _eip712_u256(order["tokenId"]),
+        _eip712_u256(order["makerAmount"]),
+        _eip712_u256(order["takerAmount"]),
+        _eip712_u256(order["expiration"]),
+        _eip712_u256(order["nonce"]),
+        _eip712_u256(order["feeRateBps"]),
+        _eip712_u256(order["side"]),
+        _eip712_u256(order["signatureType"]),
+    ))
 
 
 class Wallet:
-    """EOA or Predict smart account (Kernel 0.3.1) signer."""
+    """EOA or Predict smart account (Kernel 0.3.1) signer with precomputed EIP-712 domain caches."""
 
     def __init__(self, private_key: str, chain_id: int = 56, predict_account: str = ""):
-        Account, _, _, _, _, eth_utils = _eth_deps()
+        Account, encode_defunct, encode_typed_data, hash_eip191, eth_abi, eth_utils, SignableMessage = _eth_deps()
         if chain_id not in ADDRESSES:
             raise ValueError(f"不支持的 chain_id={chain_id}（仅支持 BNB 主网 56）")
         self.chain_id = chain_id
@@ -290,6 +333,55 @@ class Wallet:
         self.signer: str = self.account.address
         self.predict_account = eth_utils.to_checksum_address(predict_account) if predict_account else ""
         self.maker: str = self.predict_account or self.signer
+
+        keccak = eth_utils.keccak
+        self._keccak = keccak
+        self._encode_defunct = encode_defunct
+        self._hash_eip191 = hash_eip191
+        self._SignableMessage = SignableMessage
+
+        domain_type_str = "EIP712Domain(" + ",".join(f"{t} {n}" for n, t in DOMAIN_TYPES) + ")"
+        order_type_str = "Order(" + ",".join(f"{t} {n}" for n, t in ORDER_TYPES) + ")"
+        domain_typehash = keccak(text=domain_type_str)
+        self._order_typehash: bytes = keccak(text=order_type_str)
+        self._kernel_typehash: bytes = keccak(text="Kernel(bytes32 hash)")
+
+        proto_name_h = keccak(text=PROTOCOL_NAME)
+        proto_ver_h = keccak(text=PROTOCOL_VERSION)
+        chain_b = _eip712_u256(self.chain_id)
+        self._order_domain_seps: dict[tuple[bool, bool], bytes] = {}
+        for nr in (False, True):
+            for yb in (False, True):
+                vc = self.addresses[exchange_key(nr, yb)]
+                self._order_domain_seps[(nr, yb)] = keccak(
+                    domain_typehash + proto_name_h + proto_ver_h + chain_b + _eip712_addr(vc)
+                )
+
+        self._validator_prefix: str = "0x01" + self.addresses["ECDSA_VALIDATOR"][2:]
+        self._kernel_domain_sep: bytes = b""
+        if self.predict_account:
+            self._kernel_domain_sep = keccak(
+                domain_typehash
+                + keccak(text=KERNEL_NAME)
+                + keccak(text=KERNEL_VERSION)
+                + chain_b
+                + _eip712_addr(self.predict_account)
+            )
+            # One-time boot parity self-check against eth_abi.encode (0 hot-path cost)
+            ref_kdom = keccak(eth_abi.encode(
+                ["bytes32", "bytes32", "bytes32", "uint256", "address"],
+                [domain_typehash, keccak(text=KERNEL_NAME), keccak(text=KERNEL_VERSION), self.chain_id, self.predict_account],
+            ))
+            if self._kernel_domain_sep != ref_kdom:
+                raise RuntimeError("Kernel EIP-712 domain separator self-check mismatch")
+
+        # One-time boot parity self-check against reference encode_typed_data across all 4 exchange modes (0 hot-path cost)
+        probe = build_order(self, "1", WEI, WEI, 200, 1_800_000_000, is_buy=True, salt=1)
+        for nr in (False, True):
+            for yb in (False, True):
+                ref_hash = "0x" + hash_eip191(encode_typed_data(full_message=self.typed_data(probe, nr, yb))).hex()
+                if self.order_hash(probe, nr, yb) != ref_hash:
+                    raise RuntimeError(f"Order EIP-712 fast hash self-check mismatch (nr={nr}, yb={yb})")
 
     def typed_data(self, order: dict, neg_risk: bool, yield_bearing: bool) -> dict:
         return {
@@ -310,46 +402,39 @@ class Wallet:
             },
         }
 
+    def _order_parts(self, order: Mapping[str, Any], neg_risk: bool, yield_bearing: bool) -> tuple[bytes, bytes, bytes]:
+        domain_sep = self._order_domain_seps[(bool(neg_risk), bool(yield_bearing))]
+        struct_hash = self._keccak(_encode_order_struct_payload(self._order_typehash, order))
+        digest_bytes = self._keccak(b"\x19\x01" + domain_sep + struct_hash)
+        return domain_sep, struct_hash, digest_bytes
+
     def order_hash(self, order: dict, neg_risk: bool, yield_bearing: bool) -> str:
-        _, _, encode_typed_data, hash_eip191, _, _ = _eth_deps()
-        signable = encode_typed_data(full_message=self.typed_data(order, neg_risk, yield_bearing))
-        return "0x" + hash_eip191(signable).hex()
+        _, _, digest_bytes = self._order_parts(order, neg_risk, yield_bearing)
+        return "0x" + digest_bytes.hex()
 
     def sign_order(self, order: dict, neg_risk: bool, yield_bearing: bool) -> tuple[str, str]:
-        _, _, encode_typed_data, _, _, _ = _eth_deps()
-        digest = self.order_hash(order, neg_risk, yield_bearing)
+        domain_sep, struct_hash, digest_bytes = self._order_parts(order, neg_risk, yield_bearing)
+        digest_hex = "0x" + digest_bytes.hex()
         if self.predict_account:
-            return digest, self.kernel_sign(digest)
-        signable = encode_typed_data(full_message=self.typed_data(order, neg_risk, yield_bearing))
+            return digest_hex, self._kernel_sign_bytes(digest_bytes)
+        signable = self._SignableMessage(b"\x01", domain_sep, struct_hash)
         signed = self.account.sign_message(signable)
-        return digest, "0x" + signed.signature.hex()
+        return digest_hex, "0x" + signed.signature.hex()
 
     def sign_text(self, message: str) -> str:
-        _, encode_defunct, _, hash_eip191, _, _ = _eth_deps()
+        msg_def = self._encode_defunct(text=message)
         if self.predict_account:
-            return self.kernel_sign("0x" + hash_eip191(encode_defunct(text=message)).hex())
-        return "0x" + self.account.sign_message(encode_defunct(text=message)).signature.hex()
+            return self._kernel_sign_bytes(bytes(self._hash_eip191(msg_def)))
+        return "0x" + self.account.sign_message(msg_def).signature.hex()
+
+    def _kernel_sign_bytes(self, msg_hash_bytes: bytes) -> str:
+        wrapped = self._keccak(self._kernel_typehash + msg_hash_bytes)
+        digest = self._keccak(b"\x19\x01" + self._kernel_domain_sep + wrapped)
+        signed = self.account.sign_message(self._encode_defunct(primitive=digest))
+        return self._validator_prefix + signed.signature.hex()
 
     def kernel_sign(self, message_hash: str) -> str:
-        _, encode_defunct, _, _, eth_abi, eth_utils = _eth_deps()
-        keccak = eth_utils.keccak
-        domain = keccak(eth_abi.encode(
-            ["bytes32", "bytes32", "bytes32", "uint256", "address"],
-            [
-                keccak(text="EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
-                keccak(text=KERNEL_NAME),
-                keccak(text=KERNEL_VERSION),
-                self.chain_id,
-                self.predict_account,
-            ],
-        ))
-        wrapped = keccak(eth_abi.encode(
-            ["bytes32", "bytes32"],
-            [keccak(text="Kernel(bytes32 hash)"), bytes.fromhex(message_hash.removeprefix("0x"))],
-        ))
-        digest = keccak(b"\x19\x01" + domain + wrapped)
-        signed = self.account.sign_message(encode_defunct(primitive=digest))
-        return "0x01" + self.addresses["ECDSA_VALIDATOR"][2:] + signed.signature.hex()
+        return self._kernel_sign_bytes(bytes.fromhex(message_hash.removeprefix("0x")))
 
     def sign_transaction(self, tx: dict[str, Any]) -> bytes:
         signed = self.account.sign_transaction(tx)

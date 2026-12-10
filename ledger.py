@@ -88,12 +88,18 @@ class Ledger:
 
         self._batch_depth = 0
         self._dirty_tx = False
+        self._dirty_logs = False
         self._log_handles: dict[Path, Any] = {}
         self._init_schema()
         self._ensure_csv_header()
 
         # O(1) in-memory caches synced atomically with SQLite
         self._active_orders: dict[str, dict[str, Any]] = {}
+        # Live orders staged in memory before POST /orders flies (flushed to SQLite immediately after wire dispatch)
+        self._pending_order_inserts: dict[str, dict[str, Any]] = {}
+        # Bounded O(1) cache of recent non-active (terminal or cancelled_pending_check) order statuses
+        # so cancel hot path never needs a SQLite SELECT
+        self._non_active_statuses: dict[str, str] = {}
         # Recent live `cancelled_pending_check` orders still inside the ~3.5s BNB settlement blind window
         self._pending_cancel_reserve: dict[str, dict[str, Any]] = {}
         self._market_start_ms: dict[str, int] = {}
@@ -273,8 +279,12 @@ class Ledger:
             fh = path.open("a", encoding="utf-8")
             self._log_handles[path] = fh
         fh.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+        self._dirty_logs = True
 
     def _flush_logs(self) -> None:
+        if not self._dirty_logs:
+            return
+        self._dirty_logs = False
         for fh in self._log_handles.values():
             with contextlib.suppress(Exception):
                 fh.flush()
@@ -326,6 +336,9 @@ class Ledger:
         return (int(row[0]), int(row[1]), int(row[2]))
 
     def close(self) -> None:
+        if self._pending_order_inserts:
+            with contextlib.suppress(Exception):
+                self.flush_pending_order_inserts()
         if self._dirty_tx:
             with contextlib.suppress(Exception):
                 self.conn.commit()
@@ -451,6 +464,58 @@ class Ledger:
         )
         self._commit_if_needed()
 
+    def _insert_prepared_order_row(self, row: dict[str, Any]) -> None:
+        self.conn.execute(
+            """
+            INSERT OR IGNORE INTO orders (
+                order_hash, order_id, salt, mode, strategy, slug, market_id, spec_key, asset, tf, start_ms,
+                side, price, shares, notional_u, created_ms, expiry_ms, status, filled_shares,
+                model_p_at_place, edge_at_place_c, placed_bid, placed_ask, ctx_place_json, error, updated_ms
+            ) VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', 0, ?, ?, ?, ?, ?, '', ?)
+            """,
+            (
+                row["order_hash"], int(row["salt"]), row["mode"], row["strategy"], row["slug"],
+                row["market_id"], row["spec_key"], row["asset"], row["tf"], int(row["start_ms"]),
+                row["side"], float(row["price"]), float(row["shares"]), float(row["notional_u"]),
+                int(row["created_ms"]), int(row["expiry_ms"]), float(row["model_p_at_place"]),
+                float(row["edge_at_place_c"]), float(row["placed_bid"]), float(row["placed_ask"]),
+                row["ctx_place_json"], int(row["created_ms"]),
+            ),
+        )
+        self._append_jsonl(
+            self.orders_jsonl,
+            {
+                "event": "prepared", "ts_ms": int(row["created_ms"]), "mode": row["mode"], "strategy": row["strategy"],
+                "order_hash": row["order_hash"], "slug": row["slug"], "spec_key": row["spec_key"], "side": row["side"],
+                "price": float(row["price"]), "shares": float(row["shares"]),
+                "notional_u": round(float(row["notional_u"]), 4), "edge_c": round(float(row["edge_at_place_c"]), 2),
+            },
+        )
+
+    def flush_pending_order_inserts(self, order_hashes: list[str] | None = None) -> int:
+        """Persist memory-staged prepared orders to SQLite AFTER HTTP submission is already flying on the wire."""
+        if not self._pending_order_inserts:
+            return 0
+        targets = (
+            [oh.lower() for oh in order_hashes]
+            if order_hashes is not None
+            else list(self._pending_order_inserts.keys())
+        )
+        to_write: list[dict[str, Any]] = []
+        for oh in targets:
+            row = self._pending_order_inserts.get(oh)
+            if row is not None:
+                to_write.append(row)
+        if not to_write:
+            return 0
+        with self.batch():
+            for row in to_write:
+                self._insert_prepared_order_row(row)
+            self._dirty_tx = True
+        for row in to_write:
+            self._pending_order_inserts.pop(row["order_hash"], None)
+        return len(to_write)
+
     def record_order_prepared(
         self,
         *,
@@ -475,6 +540,7 @@ class Ledger:
         placed_bid: float,
         placed_ask: float,
         ctx_place_json: str,
+        defer_db: bool = False,
     ) -> dict[str, Any]:
         oh = order_hash.lower()
         row = {
@@ -497,11 +563,15 @@ class Ledger:
             "place_rtt_ms": None,
             "active_ms": None,
             "cancel_sent_ms": None,
+            "cancel_http_sent_ms": None,
             "cancel_rtt_ms": None,
             "cancelled_ms": None,
+            "cancel_ack_type": None,
             "cancel_source": None,
             "cancel_reason": None,
             "inflight_cancel": 0,
+            "ws_match_recv_ms": None,
+            "exchange_match_ms": None,
             "expiry_ms": int(expiry_ms),
             "status": "prepared",
             "filled_shares": 0.0,
@@ -516,31 +586,11 @@ class Ledger:
             "final_checked_ms": None,
             "updated_ms": int(created_ms),
         }
-        self.conn.execute(
-            """
-            INSERT INTO orders (
-                order_hash, order_id, salt, mode, strategy, slug, market_id, spec_key, asset, tf, start_ms,
-                side, price, shares, notional_u, created_ms, expiry_ms, status, filled_shares,
-                model_p_at_place, edge_at_place_c, placed_bid, placed_ask, ctx_place_json, error, updated_ms
-            ) VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', 0, ?, ?, ?, ?, ?, '', ?)
-            """,
-            (
-                oh, int(salt), mode, strategy, slug, market_id, spec_key, asset, tf, int(start_ms),
-                side, float(price), float(shares), float(notional_u), int(created_ms), int(expiry_ms),
-                float(model_p_at_place), float(edge_at_place_c), float(placed_bid), float(placed_ask),
-                ctx_place_json, int(created_ms),
-            ),
-        )
         self._active_orders[oh] = row
-        self._append_jsonl(
-            self.orders_jsonl,
-            {
-                "event": "prepared", "ts_ms": created_ms, "mode": mode, "strategy": strategy,
-                "order_hash": oh, "slug": slug, "spec_key": spec_key, "side": side,
-                "price": price, "shares": shares, "notional_u": round(notional_u, 4),
-                "edge_c": round(edge_at_place_c, 2),
-            },
-        )
+        if defer_db:
+            self._pending_order_inserts[oh] = dict(row)
+            return row
+        self._insert_prepared_order_row(row)
         self._commit_if_needed()
         return row
 
@@ -572,6 +622,9 @@ class Ledger:
         reserve_pending_cancel: bool = True,
     ) -> None:
         oh = order_hash.lower()
+        pending_row = self._pending_order_inserts.pop(oh, None)
+        if pending_row is not None:
+            self._insert_prepared_order_row(pending_row)
         cur = self._active_orders.get(oh)
         existing_row: dict[str, Any] | None = cur
         if existing_row is None and (status is not None or filled_shares is not None):
@@ -618,6 +671,8 @@ class Ledger:
         if now_ms is not None:
             updates["updated_ms"] = int(now_ms)
         if not updates:
+            if pending_row is not None:
+                self._commit_if_needed()
             return
         cols = ", ".join(f"{k} = ?" for k in updates)
         self.conn.execute(f"UPDATE orders SET {cols} WHERE order_hash = ?", (*updates.values(), oh))
@@ -649,6 +704,13 @@ class Ledger:
         elif oh in self._pending_cancel_reserve:
             self._pending_cancel_reserve[oh].update(updates)
 
+        if eff_status in ACTIVE_ORDER_STATUSES:
+            self._non_active_statuses.pop(oh, None)
+        elif eff_status in (TERMINAL_ORDER_STATUSES | {"cancelled_pending_check"}):
+            if len(self._non_active_statuses) >= 512:
+                self._non_active_statuses.pop(next(iter(self._non_active_statuses)))
+            self._non_active_statuses[oh] = str(eff_status)
+
         if event:
             self._append_jsonl(
                 self.orders_jsonl,
@@ -656,8 +718,21 @@ class Ledger:
             )
         self._commit_if_needed()
 
+    def get_active_order_fast(self, order_hash: str) -> dict[str, Any] | None:
+        return self._active_orders.get(order_hash.lower())
+
+    def non_active_status_fast(self, order_hash: str) -> str | None:
+        return self._non_active_statuses.get(order_hash.lower())
+
+    def terminal_status_fast(self, order_hash: str) -> str | None:
+        st = self._non_active_statuses.get(order_hash.lower())
+        return st if st in TERMINAL_ORDER_STATUSES else None
+
     def get_order(self, order_hash: str) -> dict[str, Any] | None:
-        r = self.conn.execute("SELECT * FROM orders WHERE order_hash = ?", (order_hash.lower(),)).fetchone()
+        oh = order_hash.lower()
+        if oh in self._pending_order_inserts:
+            return dict(self._active_orders.get(oh) or self._pending_order_inserts[oh])
+        r = self.conn.execute("SELECT * FROM orders WHERE order_hash = ?", (oh,)).fetchone()
         return dict(r) if r is not None else None
 
     def active_orders(self, mode: str) -> list[dict[str, Any]]:
@@ -706,6 +781,9 @@ class Ledger:
         exchange_match_ms: int | None = None,
     ) -> int:
         oh = order_hash.lower()
+        pending_row = self._pending_order_inserts.pop(oh, None)
+        if pending_row is not None:
+            self._insert_prepared_order_row(pending_row)
         notional_u = round(float(shares) * float(price), 6)
         slip_c = round((fill_book_mid - price) * 100.0, 3) if fill_book_mid is not None else None
         is_hard = 1 if (slip_c is not None and slip_c <= -0.5) else 0

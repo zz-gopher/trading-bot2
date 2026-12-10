@@ -4010,5 +4010,339 @@ class TestForensicHardening123(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestHotPathExpressOrder(unittest.TestCase):
+    """Verify Express-First cancel/place wire dispatch beats SQLite commit, 0 SQLite SELECT in cancel claim, and EIP-712 ABI layout."""
+
+    def test_cancel_http_enters_cancel_pool_before_sqlite_commit_and_phase3(self) -> None:
+        import time
+        import predict_client as pc
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                bot.api.jwt = "warm.jwt.tok"
+                bot.api.jwt_exp = int(time.time()) + 3600
+                try:
+                    st_ms = 1_700_000_100_000
+                    en_ms = st_ms + 900_000
+                    now_ms = st_ms + 200_000
+                    bot.now_ms = lambda: now_ms  # type: ignore[method-assign]
+                    spec = ALL_SPECS["BTC-15M"]
+                    slug = spec.slug_of(st_ms)
+                    ws = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug, line=50_000.0)
+                    ws.book = OrderBook("m1", ((0.60, 100.0),), ((0.62, 100.0),), fetched_ms=now_ms, source="ws")
+                    ws.l1_state.update(ws.book, now_ms)
+                    bot.windows["BTC-15M"] = ws
+                    bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+
+                    oh = "0x" + "e1" * 32
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh, salt=801, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms - 20_000, expiry_ms=en_ms + 60_000, model_p_at_place=0.63,
+                        edge_at_place_c=3.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh, order_id="oid-exp-1", status="open", now_ms=now_ms - 19_900)
+
+                    timeline: list[str] = []
+                    get_order_calls_before_http = 0
+                    http_dispatched = False
+
+                    orig_get_order = bot.ledger.get_order
+                    def _spy_get_order(h: str) -> dict[str, Any] | None:
+                        nonlocal get_order_calls_before_http
+                        if not http_dispatched:
+                            get_order_calls_before_http += 1
+                        return orig_get_order(h)
+
+                    orig_persist = bot._persist_claimed_live_cancels
+                    def _spy_persist(updates: Any, ts: int) -> None:
+                        timeline.append("SQLITE_PERSIST")
+                        return orig_persist(updates, ts)
+
+                    orig_p3 = bot._prepare_phase3_entries_locked
+                    def _spy_p3(*args: Any, **kwargs: Any) -> Any:
+                        timeline.append("PHASE3")
+                        return orig_p3(*args, **kwargs)
+
+                    loop = asyncio.get_running_loop()
+                    orig_run_in_exec = loop.run_in_executor
+                    def _spy_run_in_exec(executor: Any, func: Any, *args: Any) -> Any:
+                        nonlocal http_dispatched
+                        if func is pc._http_sync:
+                            http_dispatched = True
+                            timeline.append("CANCEL_HTTP_SUBMITTED")
+                        return orig_run_in_exec(executor, func, *args)
+
+                    orig_http_sync = pc._http_sync
+                    def _fake_http(url: str, payload: Any, *args: Any, **kwargs: Any) -> str:
+                        time.sleep(0.015)
+                        return '{"success":true,"removed":["oid-exp-1"],"noop":[]}'
+
+                    bot.ledger.get_order = _spy_get_order  # type: ignore[method-assign]
+                    bot._persist_claimed_live_cancels = _spy_persist  # type: ignore[method-assign]
+                    bot._prepare_phase3_entries_locked = _spy_p3  # type: ignore[method-assign]
+                    loop.run_in_executor = _spy_run_in_exec  # type: ignore[method-assign]
+                    pc._http_sync = _fake_http
+                    try:
+                        await bot.step_keys(["BTC-15M"], allow_place=True, wait_submits=True)
+                    finally:
+                        pc._http_sync = orig_http_sync
+                        loop.run_in_executor = orig_run_in_exec  # type: ignore[method-assign]
+
+                    # 1) ZERO SQLite SELECTs happened before cancel HTTP entered `_cancel_pool`!
+                    self.assertEqual(get_order_calls_before_http, 0)
+                    # 2) Cancel HTTP entered `_cancel_pool` STRICTLY BEFORE SQLite commit & deferred Phase 3!
+                    self.assertIn("CANCEL_HTTP_SUBMITTED", timeline)
+                    self.assertIn("SQLITE_PERSIST", timeline)
+                    self.assertLess(timeline.index("CANCEL_HTTP_SUBMITTED"), timeline.index("SQLITE_PERSIST"))
+                    if "PHASE3" in timeline:
+                        self.assertLess(timeline.index("CANCEL_HTTP_SUBMITTED"), timeline.index("PHASE3"))
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_hash_cancel_enters_cancel_pool_before_sqlite_with_zero_selects(self) -> None:
+        import time
+        import predict_client as pc
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                bot.api.jwt = "warm.jwt.tok"
+                bot.api.jwt_exp = int(time.time()) + 3600
+                try:
+                    st_ms = 1_700_000_100_000
+                    en_ms = st_ms + 900_000
+                    now_ms = st_ms + 200_000
+                    bot.now_ms = lambda: now_ms  # type: ignore[method-assign]
+                    spec = ALL_SPECS["BTC-15M"]
+                    slug = spec.slug_of(st_ms)
+                    ws = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug, line=50_000.0)
+                    ws.book = OrderBook("m1", ((0.60, 100.0),), ((0.62, 100.0),), fetched_ms=now_ms, source="ws")
+                    ws.l1_state.update(ws.book, now_ms)
+                    bot.windows["BTC-15M"] = ws
+                    bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+
+                    oh = "0x" + "e2" * 32
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh, salt=802, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms - 20_000, expiry_ms=en_ms + 60_000, model_p_at_place=0.63,
+                        edge_at_place_c=3.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot._inflight_submit_hashes.add(oh)
+
+                    timeline: list[str] = []
+                    get_order_calls_before_http = 0
+                    http_dispatched = False
+
+                    orig_get_order = bot.ledger.get_order
+                    def _spy_get_order(h: str) -> dict[str, Any] | None:
+                        nonlocal get_order_calls_before_http
+                        if not http_dispatched:
+                            get_order_calls_before_http += 1
+                        return orig_get_order(h)
+
+                    orig_persist = bot._persist_claimed_live_cancels
+                    def _spy_persist(updates: Any, ts: int) -> None:
+                        timeline.append("SQLITE_PERSIST")
+                        return orig_persist(updates, ts)
+
+                    loop = asyncio.get_running_loop()
+                    orig_run_in_exec = loop.run_in_executor
+                    def _spy_run_in_exec(executor: Any, func: Any, *args: Any) -> Any:
+                        nonlocal http_dispatched
+                        if func is pc._http_sync:
+                            http_dispatched = True
+                            timeline.append("HASH_CANCEL_HTTP_SUBMITTED")
+                        return orig_run_in_exec(executor, func, *args)
+
+                    orig_http_sync = pc._http_sync
+                    def _fake_http(url: str, payload: Any, *args: Any, **kwargs: Any) -> str:
+                        time.sleep(0.015)
+                        return f'{{"success":true,"removed":["{oh}"],"noop":[]}}'
+
+                    bot.ledger.get_order = _spy_get_order  # type: ignore[method-assign]
+                    bot._persist_claimed_live_cancels = _spy_persist  # type: ignore[method-assign]
+                    loop.run_in_executor = _spy_run_in_exec  # type: ignore[method-assign]
+                    pc._http_sync = _fake_http
+                    try:
+                        await bot.step_keys(["BTC-15M"], allow_place=False, wait_submits=True)
+                    finally:
+                        pc._http_sync = orig_http_sync
+                        loop.run_in_executor = orig_run_in_exec  # type: ignore[method-assign]
+
+                    self.assertEqual(get_order_calls_before_http, 0)
+                    self.assertIn("HASH_CANCEL_HTTP_SUBMITTED", timeline)
+                    self.assertIn("SQLITE_PERSIST", timeline)
+                    self.assertLess(timeline.index("HASH_CANCEL_HTTP_SUBMITTED"), timeline.index("SQLITE_PERSIST"))
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_place_http_enters_write_pool_before_sqlite_insert_and_instant_update_is_race_safe(self) -> None:
+        import time
+        import predict_client as pc
+        from strategy_v5e import EntryIntent
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                bot.api.jwt = "warm.jwt.tok"
+                bot.api.jwt_exp = int(time.time()) + 3600
+                try:
+                    st_ms = 1_700_000_100_000
+                    en_ms = st_ms + 900_000
+                    now_ms = st_ms + 200_000
+                    bot.now_ms = lambda: now_ms  # type: ignore[method-assign]
+                    spec = ALL_SPECS["BTC-15M"]
+                    slug = spec.slug_of(st_ms)
+                    ws = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug, line=50_000.0)
+                    ws.meta = MarketMeta(
+                        market_id="m1", slug=slug, condition_id="0x" + "1" * 64, question="BTC",
+                        status="OPEN", trading_status="OPEN", fee_bps=200, neg_risk=False,
+                        yield_bearing=False, up_token="1", down_token="2", up_index_set=1,
+                        down_index_set=2, up_is_first=True, start_price=50_000.0, resolved_outcome=None,
+                        fetched_ms=now_ms,
+                    )
+                    ws.book = OrderBook("m1", ((0.63, 100.0),), ((0.65, 100.0),), fetched_ms=now_ms, source="ws")
+                    ws.l1_state.update(ws.book, now_ms)
+                    bot.windows["BTC-15M"] = ws
+                    bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+
+                    # Part A: Deferred insert + instant update_order race safety (e.g. instant WS rejectedPostOnly)
+                    oh_race = "0x" + "f4" * 32
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_race, salt=901, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.64, shares=2.5, notional_u=1.60,
+                        created_ms=now_ms, expiry_ms=en_ms + 60_000, model_p_at_place=0.67,
+                        edge_at_place_c=3.0, placed_bid=0.63, placed_ask=0.65, ctx_place_json="{}",
+                        defer_db=True,
+                    )
+                    # Visible in RAM get_order() & active_orders() BEFORE SQLite INSERT!
+                    self.assertIsNotNone(bot.ledger.get_order(oh_race))
+                    self.assertEqual(len(bot.ledger.active_orders("live")), 1)
+                    raw_cnt = bot.ledger.conn.execute("SELECT COUNT(*) FROM orders WHERE order_hash = ?", (oh_race,)).fetchone()[0]
+                    self.assertEqual(raw_cnt, 0)
+                    # Instant update_order auto-inserts row first so UPDATE lands cleanly!
+                    bot.ledger.update_order(oh_race, status="rejected", cancel_source="post_only_reject", now_ms=now_ms + 5)
+                    row_race = bot.ledger.get_order(oh_race)
+                    assert row_race is not None
+                    self.assertEqual(row_race["status"], "rejected")
+                    self.assertEqual(bot.ledger.terminal_status_fast(oh_race), "rejected")
+                    self.assertEqual(bot.ledger.flush_pending_order_inserts([oh_race]), 0)
+
+                    # Part B: Live place dispatch order: POST /orders enters `_write_pool` BEFORE flush_pending_order_inserts!
+                    oh_p = "0x" + "f5" * 32
+                    intent = EntryIntent(
+                        "BTC-15M", slug, "BTC", "15m", "up", 1, 0.64, 2.5, 1.60,
+                        0.67, 3.0, 0.63, 0.65, 0.0, 1.0, "{}",
+                    )
+                    meta = {"price": 0.64, "shares": 2.5, "notional_usd": 1.60, "salt": 902, "expiration": en_ms // 1000 + 60}
+
+                    def _fake_prep(_ws: Any, _it: Any, ts: int) -> Any:
+                        bot.ledger.record_order_prepared(
+                            order_hash=oh_p, salt=902, mode="live", strategy=STRATEGY_ID,
+                            slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                            start_ms=st_ms, side="up", price=0.64, shares=2.5, notional_u=1.60,
+                            created_ms=ts, expiry_ms=en_ms + 60_000, model_p_at_place=0.67,
+                            edge_at_place_c=3.0, placed_bid=0.63, placed_ask=0.65, ctx_place_json="{}",
+                            defer_db=True,
+                        )
+                        return oh_p, {"data": {"order": {"hash": oh_p}}}, meta, intent, ws, ts
+
+                    ctx_up = _make_ctx(slug=slug, start_ms=st_ms, end_ms=en_ms, now_ms=now_ms, spot_mid=50_050.0, up_bid=0.63, up_ask=0.65)
+                    bot._build_market_context = lambda _w, _t, _r: ctx_up  # type: ignore[method-assign]
+                    bot._prepare_live_order = _fake_prep  # type: ignore[method-assign]
+
+                    timeline: list[str] = []
+                    orig_flush = bot.ledger.flush_pending_order_inserts
+                    def _spy_flush(hashes: Any = None) -> int:
+                        timeline.append("SQLITE_PLACE_FLUSH")
+                        return orig_flush(hashes)
+
+                    loop = asyncio.get_running_loop()
+                    orig_run_in_exec = loop.run_in_executor
+                    def _spy_run_in_exec(executor: Any, func: Any, *args: Any) -> Any:
+                        if func is pc._http_sync:
+                            timeline.append("PLACE_HTTP_SUBMITTED")
+                        return orig_run_in_exec(executor, func, *args)
+
+                    orig_http_sync = pc._http_sync
+                    def _fake_place_http(url: str, payload: Any, *args: Any, **kwargs: Any) -> str:
+                        time.sleep(0.015)
+                        return f'{{"success":true,"data":{{"orderId":"oid-place-1","orderHash":"{oh_p}","code":"OK"}}}}'
+
+                    bot.ledger.flush_pending_order_inserts = _spy_flush  # type: ignore[method-assign]
+                    loop.run_in_executor = _spy_run_in_exec  # type: ignore[method-assign]
+                    pc._http_sync = _fake_place_http
+                    try:
+                        await bot.step_keys(["BTC-15M"], allow_place=True, wait_submits=True)
+                    finally:
+                        pc._http_sync = orig_http_sync
+                        loop.run_in_executor = orig_run_in_exec  # type: ignore[method-assign]
+
+                    self.assertIn("PLACE_HTTP_SUBMITTED", timeline)
+                    self.assertIn("SQLITE_PLACE_FLUSH", timeline)
+                    self.assertLess(timeline.index("PLACE_HTTP_SUBMITTED"), timeline.index("SQLITE_PLACE_FLUSH"))
+                    row_p = bot.ledger.get_order(oh_p)
+                    assert row_p is not None
+                    self.assertEqual(row_p["status"], "open")
+                    self.assertEqual(row_p["order_id"], "oid-place-1")
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_eip712_fast_abi_word_encoder_exact_layout(self) -> None:
+        from predict_client import ZERO_ADDRESS, _eip712_addr, _eip712_u256, _encode_order_struct_payload
+
+        th = bytes(range(32))
+        maker = "0x1111111111111111111111111111111111111111"
+        order = {
+            "salt": "42",
+            "maker": maker,
+            "signer": "0X2222222222222222222222222222222222222222",
+            "taker": ZERO_ADDRESS,
+            "tokenId": str(10**30 + 7),
+            "makerAmount": str(1_600_000_000_000_000_000),
+            "takerAmount": str(2_500_000_000_000_000_000),
+            "expiration": "1800000000",
+            "nonce": "0",
+            "feeRateBps": "200",
+            "side": 0,
+            "signatureType": 0,
+        }
+        buf = _encode_order_struct_payload(th, order)
+        # 1 typehash + 12 static 32-byte words = 416 bytes exact
+        self.assertEqual(len(buf), 13 * 32)
+        self.assertEqual(buf[:32], th)
+        self.assertEqual(int.from_bytes(buf[32:64], "big"), 42)
+        self.assertEqual(buf[64:76], b"\x00" * 12)
+        self.assertEqual(buf[76:96], bytes.fromhex("11" * 20))
+        self.assertEqual(buf[108:128], bytes.fromhex("22" * 20))
+        self.assertEqual(buf[128:160], b"\x00" * 32)
+        self.assertEqual(int.from_bytes(buf[160:192], "big"), 10**30 + 7)
+        self.assertEqual(int.from_bytes(buf[320:352], "big"), 200)
+        self.assertEqual(int.from_bytes(buf[352:384], "big"), 0)
+        self.assertEqual(int.from_bytes(buf[384:416], "big"), 0)
+        with self.assertRaises(ValueError):
+            _eip712_u256(-1)
+        with self.assertRaises(ValueError):
+            _eip712_addr("0x1234")
+
+
 if __name__ == "__main__":
     unittest.main()

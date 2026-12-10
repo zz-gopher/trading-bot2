@@ -929,6 +929,7 @@ class V5ELiveBot:
             placed_bid=intent.placed_bid,
             placed_ask=intent.placed_ask,
             ctx_place_json=intent.ctx_json,
+            defer_db=True,
         )
         return ohash, body, meta, intent, ws, now_ms
 
@@ -1376,8 +1377,8 @@ class V5ELiveBot:
         spec_key = str(order["spec_key"])
         if not ohash:
             return False
-        db_pre = self.ledger.get_order(ohash)
-        if db_pre is not None and str(db_pre.get("status") or "") in (TERMINAL_ORDER_STATUSES | {"cancelled_pending_check"}):
+        st_pre = self.ledger.non_active_status_fast(ohash)
+        if st_pre in (TERMINAL_ORDER_STATUSES | {"cancelled_pending_check"}):
             return True
         if not held:
             if ohash in self._cancelling_hashes:
@@ -1477,10 +1478,23 @@ class V5ELiveBot:
         for o, src, rsn, cjson in dedup:
             oh_c = str(o["order_hash"]).lower()
             oid_c = str(o.get("order_id") or "")
-            db_r = self.ledger.get_order(oh_c)
-            if db_r is not None and str(db_r.get("status") or "") in TERMINAL_ORDER_STATUSES:
-                o["status"] = str(db_r["status"])
+            term_st = self.ledger.terminal_status_fast(oh_c)
+            if term_st is not None:
+                o["status"] = term_st
                 continue
+            mem_o = self.ledger.get_active_order_fast(oh_c)
+            if mem_o is not None:
+                if str(mem_o.get("status") or "") in TERMINAL_ORDER_STATUSES:
+                    o["status"] = str(mem_o["status"])
+                    continue
+                if not oid_c and mem_o.get("order_id"):
+                    oid_c = str(mem_o["order_id"])
+                    o["order_id"] = oid_c
+            elif oh_c not in self._inflight_submit_hashes:
+                db_r = self.ledger.get_order(oh_c)
+                if db_r is not None and str(db_r.get("status") or "") in TERMINAL_ORDER_STATUSES:
+                    o["status"] = str(db_r["status"])
+                    continue
             self._apply_cancel_cooldown(str(o["spec_key"]), now_ms, source=src, side=str(o.get("side") or ""))
             if oid_c:
                 if oid_c in self._cancelling_oids:
@@ -1636,8 +1650,8 @@ class V5ELiveBot:
             if reconcile_fast:
                 async def _rec_no_oid(ord_row: dict[str, Any], src: str, rsn: str, cjson: str | None) -> None:
                     oh = str(ord_row["order_hash"]).lower()
-                    db_pre = self.ledger.get_order(oh)
-                    if db_pre is not None and str(db_pre.get("status") or "") in (TERMINAL_ORDER_STATUSES | {"cancelled_pending_check"}):
+                    st_pre = self.ledger.non_active_status_fast(oh)
+                    if st_pre in (TERMINAL_ORDER_STATUSES | {"cancelled_pending_check"}):
                         return
                     is_infl = oh in self._inflight_submit_hashes
                     ok_h = await self._cancel_single_live_hash(
@@ -1665,7 +1679,10 @@ class V5ELiveBot:
                     elif now_ms > int(ord_row["expiry_ms"]) + 120_000:
                         self.ledger.update_order(oh, status="not_found", final_checked_ms=now_ms, event="not_found", now_ms=now_ms)
 
-                await asyncio.gather(*(_rec_no_oid(*it) for it in reconcile_fast), return_exceptions=True)
+                if len(reconcile_fast) == 1:
+                    await _rec_no_oid(*reconcile_fast[0])
+                else:
+                    await asyncio.gather(*(_rec_no_oid(*it) for it in reconcile_fast), return_exceptions=True)
         finally:
             for oid_c in claimed_oids:
                 self._cancelling_oids.discard(oid_c)
@@ -2101,8 +2118,12 @@ class V5ELiveBot:
             )
             self._inflight_cancels.add(ctask)
             ctask.add_done_callback(self._inflight_cancels.discard)
-            # Yield one tick so `ctask` immediately hands POST /orders/remove to the warm worker thread!
+            # Yield enough loop ticks so `_remove_hedged`'s `primary` task hands POST /orders/remove (or /remove-by-hash)
+            # to `_cancel_pool` BEFORE SQLite commit and deferred Phase 3 run!
             await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            if len(live_cancels_rec) > 1:
+                await asyncio.sleep(0)
             if live_cancel_db_updates:
                 self._persist_claimed_live_cancels(live_cancel_db_updates, cancel_now_ms)
             if wait_submits:
@@ -2125,12 +2146,17 @@ class V5ELiveBot:
                 self._refresh_active_keys()
 
         if live_prepared:
+            staged_hashes = [p[0].lower() for p in live_prepared]
+            task = asyncio.create_task(self._submit_live_batch(live_prepared), name="v5e-live-submit")
+            self._inflight_submits.add(task)
+            task.add_done_callback(self._inflight_submits.discard)
+            # Express-First Place: yield so POST /orders enters `_write_pool` BEFORE SQLite INSERT + WAL commit!
+            await asyncio.sleep(0)
+            if len(live_prepared) > 1:
+                await asyncio.sleep(0)
+            self.ledger.flush_pending_order_inserts(staged_hashes)
             if wait_submits:
-                await self._submit_live_batch(live_prepared)
-            else:
-                task = asyncio.create_task(self._submit_live_batch(live_prepared), name="v5e-live-submit")
-                self._inflight_submits.add(task)
-                task.add_done_callback(self._inflight_submits.discard)
+                await task
 
     def _prepare_phase3_entries_locked(
         self,
