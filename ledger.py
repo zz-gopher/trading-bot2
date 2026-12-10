@@ -151,11 +151,15 @@ class Ledger:
             place_rtt_ms INTEGER,
             active_ms INTEGER,
             cancel_sent_ms INTEGER,
+            cancel_http_sent_ms INTEGER,
             cancel_rtt_ms INTEGER,
             cancelled_ms INTEGER,
+            cancel_ack_type TEXT,
             cancel_source TEXT,
             cancel_reason TEXT,
             inflight_cancel INTEGER DEFAULT 0,
+            ws_match_recv_ms INTEGER,
+            exchange_match_ms INTEGER,
             expiry_ms INTEGER,
             status TEXT,
             filled_shares REAL DEFAULT 0,
@@ -195,9 +199,15 @@ class Ledger:
             markout_5s_c REAL,
             markout_30s_c REAL,
             markout_120s_c REAL,
+            markout_5s_spot_mid REAL,
+            markout_5s_book_mid REAL,
             outcome TEXT,
             realized_pnl_u REAL,
-            ctx_json TEXT
+            ctx_json TEXT,
+            ctx_fill_json TEXT,
+            match_ms INTEGER,
+            ws_match_recv_ms INTEGER,
+            exchange_match_ms INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS redeems (
@@ -229,9 +239,27 @@ class Ledger:
         CREATE INDEX IF NOT EXISTS idx_markets_end ON markets(end_ms);
         """)
         # Backward-compatible schema migration for existing SQLite ledgers
+        ord_cols = {str(r[1]) for r in self.conn.execute("PRAGMA table_info(orders)").fetchall()}
+        for col_name, col_type in (
+            ("cancel_http_sent_ms", "INTEGER"),
+            ("cancel_ack_type", "TEXT"),
+            ("ws_match_recv_ms", "INTEGER"),
+            ("exchange_match_ms", "INTEGER"),
+        ):
+            if col_name not in ord_cols:
+                self.conn.execute(f"ALTER TABLE orders ADD COLUMN {col_name} {col_type}")
         fill_cols = {str(r[1]) for r in self.conn.execute("PRAGMA table_info(fills)").fetchall()}
-        if "markout_120s_c" not in fill_cols:
-            self.conn.execute("ALTER TABLE fills ADD COLUMN markout_120s_c REAL")
+        for col_name, col_type in (
+            ("markout_120s_c", "REAL"),
+            ("markout_5s_spot_mid", "REAL"),
+            ("markout_5s_book_mid", "REAL"),
+            ("ctx_fill_json", "TEXT"),
+            ("match_ms", "INTEGER"),
+            ("ws_match_recv_ms", "INTEGER"),
+            ("exchange_match_ms", "INTEGER"),
+        ):
+            if col_name not in fill_cols:
+                self.conn.execute(f"ALTER TABLE fills ADD COLUMN {col_name} {col_type}")
         self.conn.commit()
 
     def _ensure_csv_header(self) -> None:
@@ -525,11 +553,15 @@ class Ledger:
         place_rtt_ms: int | None = None,
         active_ms: int | None = None,
         cancel_sent_ms: int | None = None,
+        cancel_http_sent_ms: int | None = None,
         cancel_rtt_ms: int | None = None,
         cancelled_ms: int | None = None,
+        cancel_ack_type: str | None = None,
         cancel_source: str | None = None,
         cancel_reason: str | None = None,
         inflight_cancel: int | None = None,
+        ws_match_recv_ms: int | None = None,
+        exchange_match_ms: int | None = None,
         filled_shares: float | None = None,
         avg_fill_price: float | None = None,
         ctx_cancel_json: str | None = None,
@@ -566,11 +598,15 @@ class Ledger:
             ("place_rtt_ms", place_rtt_ms),
             ("active_ms", active_ms),
             ("cancel_sent_ms", cancel_sent_ms),
+            ("cancel_http_sent_ms", cancel_http_sent_ms),
             ("cancel_rtt_ms", cancel_rtt_ms),
             ("cancelled_ms", cancelled_ms),
+            ("cancel_ack_type", cancel_ack_type),
             ("cancel_source", cancel_source),
             ("cancel_reason", cancel_reason),
             ("inflight_cancel", inflight_cancel),
+            ("ws_match_recv_ms", ws_match_recv_ms),
+            ("exchange_match_ms", exchange_match_ms),
             ("filled_shares", filled_shares),
             ("avg_fill_price", avg_fill_price),
             ("ctx_cancel_json", ctx_cancel_json),
@@ -664,6 +700,10 @@ class Ledger:
         fill_book_mid: float | None,
         ctx_json: str,
         fee_u: float = 0.0,
+        ctx_fill_json: str | None = None,
+        match_ms: int | None = None,
+        ws_match_recv_ms: int | None = None,
+        exchange_match_ms: int | None = None,
     ) -> int:
         oh = order_hash.lower()
         notional_u = round(float(shares) * float(price), 6)
@@ -674,13 +714,16 @@ class Ledger:
             INSERT INTO fills (
                 order_hash, order_id, mode, strategy, slug, spec_key, asset, tf, side, fill_ms,
                 shares, price, notional_u, fee_u, source, place_rtt_ms, fill_book_mid, slip_at_fill_c,
-                is_hard_fill, ctx_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                is_hard_fill, ctx_json, ctx_fill_json, match_ms, ws_match_recv_ms, exchange_match_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 oh, order_id, mode, strategy, slug, spec_key, asset, tf, side, int(fill_ms),
                 float(shares), float(price), notional_u, float(fee_u), source, place_rtt_ms,
-                fill_book_mid, slip_c, is_hard, ctx_json,
+                fill_book_mid, slip_c, is_hard, ctx_json, ctx_fill_json,
+                int(match_ms) if match_ms is not None else None,
+                int(ws_match_recv_ms) if ws_match_recv_ms is not None else None,
+                int(exchange_match_ms) if exchange_match_ms is not None else None,
             ),
         )
         fid = int(cur.lastrowid or 0)
@@ -730,7 +773,9 @@ class Ledger:
         self._append_jsonl(
             self.fills_jsonl,
             {
-                "fill_id": fid, "ts_ms": fill_ms, "mode": mode, "strategy": strategy,
+                "fill_id": fid, "ts_ms": fill_ms, "match_ms": match_ms,
+                "ws_match_recv_ms": ws_match_recv_ms, "exchange_match_ms": exchange_match_ms,
+                "mode": mode, "strategy": strategy,
                 "order_hash": oh, "order_id": order_id, "slug": slug, "spec_key": spec_key,
                 "side": side, "shares": shares, "price": price, "notional_u": round(notional_u, 4),
                 "source": source, "slip_c": slip_c, "is_hard": bool(is_hard),
@@ -755,19 +800,40 @@ class Ledger:
         ph = ",".join("?" for _ in slugs)
         rows = self.conn.execute(
             f"""
-            SELECT fill_id, slug, spec_key, side, fill_ms, price, markout_5s_c, markout_30s_c, markout_120s_c
+            SELECT fill_id, slug, spec_key, side, fill_ms, match_ms, price, markout_5s_c, markout_30s_c, markout_120s_c
             FROM fills
             WHERE mode = ?
               AND slug IN ({ph})
               AND (markout_5s_c IS NULL OR markout_30s_c IS NULL OR markout_120s_c IS NULL)
-              AND ? - fill_ms >= 5000
+              AND ? - COALESCE(match_ms, fill_ms) >= 5000
             """,
             (mode, *slugs, now_ms),
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def update_markout(self, fill_id: int, horizon_s: int, mo_c: float) -> None:
+    def update_markout(
+        self,
+        fill_id: int,
+        horizon_s: int,
+        mo_c: float,
+        *,
+        spot_mid: float | None = None,
+        book_mid: float | None = None,
+    ) -> None:
         if horizon_s == 5:
+            if spot_mid is not None or book_mid is not None:
+                self.conn.execute(
+                    "UPDATE fills SET markout_5s_c = ?, markout_5s_spot_mid = COALESCE(?, markout_5s_spot_mid), "
+                    "markout_5s_book_mid = COALESCE(?, markout_5s_book_mid) WHERE fill_id = ?",
+                    (
+                        round(float(mo_c), 3),
+                        round(float(spot_mid), 6) if spot_mid is not None else None,
+                        round(float(book_mid), 4) if book_mid is not None else None,
+                        int(fill_id),
+                    ),
+                )
+                self._commit_if_needed()
+                return
             col = "markout_5s_c"
         elif horizon_s == 30:
             col = "markout_30s_c"

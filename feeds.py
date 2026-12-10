@@ -525,6 +525,7 @@ class SpotTick:
     recv_ms: int
     bid_qty: float = 0.0
     ask_qty: float = 0.0
+    exch_ms: int = 0
 
     @property
     def microprice(self) -> float:
@@ -902,9 +903,11 @@ class BinanceSpotFeed:
                                     )
                             else:
                                 drift_since.pop(sym, None)
+                        ex_ms = int(data.get("E") or data.get("T") or 0)
                         tk = SpotTick(
                             sym, bid, ask, mid, now_ms,
                             float(data.get("B") or 0.0), float(data.get("A") or 0.0),
+                            ex_ms,
                         )
                         self.ticks[sym] = tk
                         self.bbo_msgs += 1
@@ -1137,9 +1140,11 @@ class BinancePerpFeed:
                     bid = float(data.get("b") or 0.0)
                     ask = float(data.get("a") or 0.0)
                     if bid > 0.0 and ask > 0.0:
+                        ex_ms = int(data.get("E") or data.get("T") or 0)
                         tk = SpotTick(
                             sym, bid, ask, 0.5 * (bid + ask), now_ms,
                             float(data.get("B") or 0.0), float(data.get("A") or 0.0),
+                            ex_ms,
                         )
                         self.ticks[sym] = tk
                         self.bbo_msgs += 1
@@ -1724,6 +1729,14 @@ class CrossExchangeLeadFeed:
         den = sum(w for v, w in parts if v is not None)
         cons = (num / den) if den > 1e-9 else None
         return cons, by, ok
+
+    def latest_recv_ms(self, symbol: str) -> int | None:
+        sym = symbol.upper()
+        with self._lock:
+            ep_ok = self._ext_px.get(("okx", sym))
+            ep_by = self._ext_px.get(("bybit", sym))
+        ts_list = [ep[1] for ep in (ep_ok, ep_by) if ep is not None and ep[1] > 0]
+        return max(ts_list) if ts_list else None
 
     def _apply_bybit_l1_msg(
         self, msg: dict[str, Any], l1: dict[str, list[float]], now_ms: int

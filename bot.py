@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import datetime as dt
 import hashlib
+import json
 import logging
 import logging.handlers
 import math
@@ -84,6 +85,8 @@ from strategy_v5e import (
     POST_CANCEL_COOLDOWN_MS,
     POST_FILL_COOLDOWN_MS,
     POST_ONLY_REJECT_FALLBACK_MS,
+    SHIELD_CANCEL_SOURCES,
+    SHIELD_SAME_SIDE_COOLDOWN_MS,
     STRATEGY_ID,
     TTL_MS,
     V5_MIN_LEFT_S_15M,
@@ -208,6 +211,9 @@ class V5ELiveBot:
         self._force_entry_keys: set[str] = set()
         self._active_order_keys: set[str] = set()
         self._cooldown_until_ms: dict[str, int] = {}
+        self._side_shield_cooldown_until_ms: dict[tuple[str, str], int] = {}
+        self._last_cancel_info: dict[str, tuple[str, int, str]] = {}
+        self._match_telemetry: dict[str, dict[str, Any]] = {}
         self._reject_wait_book_until_ms: dict[str, int] = {}
         self._last_entry_ms: dict[str, int] = {}
         self._last_fast_entry_ms: dict[str, int] = {}
@@ -366,7 +372,7 @@ class V5ELiveBot:
             self._reject_wait_book_until_ms.pop(spec_key, None)
             self._wake_requote(spec_key)
         else:
-            self._apply_cancel_cooldown(spec_key, now_ms, now_ms, source="post_only_reject")
+            self._apply_cancel_cooldown(spec_key, now_ms, now_ms, source="post_only_reject", side=side_str)
 
     def _schedule_ws_reconcile(self, order_row: dict[str, Any], now_ms: int) -> None:
         ohash = str(order_row.get("order_hash") or "").lower()
@@ -463,6 +469,18 @@ class V5ELiveBot:
                 "ordertransactionfailed",
                 "ordermarketmatchplan",
             ):
+                if ev_l != "ordertransactionfailed" and ohash not in self._match_telemetry:
+                    # Zero-hot-path-cost in-memory match capture (0 SQLite/network I/O; persisted on reconcile batch)
+                    if len(self._match_telemetry) > 512:
+                        self._match_telemetry.clear()
+                    ws_m = self.windows.get(spec_key)
+                    exch_ts = self._parse_event_ts_ms(ev)
+                    fill_ctx = self._capture_fill_ctx_json(ws_m, str(db_row.get("slug") or ""), side_str, px, now_ms)
+                    self._match_telemetry[ohash] = {
+                        "ws_match_recv_ms": now_ms,
+                        "exchange_match_ms": exch_ts,
+                        "ctx_fill_json": fill_ctx,
+                    }
                 if cur_st not in ("filled", "final", "not_found", "rejected"):
                     self._schedule_ws_reconcile(dict(db_row), now_ms)
                 return
@@ -726,6 +744,7 @@ class V5ELiveBot:
         d_iv = self.deribit.get_iv(ws.spec.asset, now_ms)
         sh_w = self.shapes.get(sym)
         vol_shape_ratio = sh_w.shape_ratio_at(now_ms) if sh_w is not None else 1.0
+        tk_p = self.perp.ticks.get(sym)
         return MarketContext(
             spec_key=ws.spec.key,
             slug=ws.slug,
@@ -752,7 +771,66 @@ class V5ELiveBot:
             mom_10s_bps=mom10,
             book=ws.book,
             l1_state=ws.l1_state,
+            spot_exch_ms=tk.exch_ms or None,
+            perp_recv_ms=tk_p.recv_ms if tk_p is not None else None,
+            xex_recv_ms=self.xex.latest_recv_ms(sym),
         )
+
+    @staticmethod
+    def _parse_event_ts_ms(ev: dict[str, Any]) -> int | None:
+        for k in ("timestamp", "matchedAt", "executedAt", "createdAt", "ts"):
+            raw = ev.get(k)
+            if raw is None or raw == "":
+                continue
+            if isinstance(raw, (int, float)):
+                v = float(raw)
+                if math.isfinite(v) and v > 0:
+                    return int(v * 1000.0) if v < 1e12 else int(v)
+            elif isinstance(raw, str):
+                s = raw.strip()
+                if s.isdigit():
+                    v_i = int(s)
+                    return v_i * 1000 if v_i < 10**12 else v_i
+                try:
+                    dt_v = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+                    return int(dt_v.timestamp() * 1000)
+                except Exception:
+                    continue
+        return None
+
+    def _capture_fill_ctx_json(
+        self, ws: WindowState | None, slug: str, side_str: str, px: float, now_ms: int
+    ) -> str | None:
+        """Pure in-memory snapshot at match/fill instant (0 I/O, 0 hot-path impact)."""
+        try:
+            if ws is not None and ws.slug == slug:
+                ctx = self._build_market_context(ws, now_ms, self._current_deribit_regime_ratio(now_ms))
+                if ctx is not None:
+                    p_up = compute_v5e_p_up(ctx, now_ms)
+                    s_sign = 1 if side_str.lower() == "up" else -1
+                    return build_feature_snapshot_json(ctx, now_ms, p_up, s_sign, px)
+                sym = ws.spec.symbol
+                tk = self.spot.ticks.get(sym)
+                tk_p = self.perp.ticks.get(sym)
+                xex_ts = self.xex.latest_recv_ms(sym)
+                bk_mid = ws.book.side_mid(side_str) if ws.book is not None else None
+                return json.dumps(
+                    {
+                        "ts": now_ms,
+                        "px": round(px, 4),
+                        "spot_mid": round(tk.mid, 6) if tk is not None else None,
+                        "spot_age_ms": max(0, now_ms - tk.recv_ms) if tk is not None else None,
+                        "spot_exch_ms": (tk.exch_ms or None) if tk is not None else None,
+                        "perp_age_ms": max(0, now_ms - tk_p.recv_ms) if tk_p is not None else None,
+                        "xex_age_ms": max(0, now_ms - xex_ts) if xex_ts else None,
+                        "book_age_ms": max(0, now_ms - int(ws.book.fetched_ms)) if (ws.book is not None and ws.book.fetched_ms) else None,
+                        "s_mid": round(bk_mid, 4) if bk_mid is not None else None,
+                    },
+                    separators=(",", ":"),
+                )
+        except Exception:
+            return None
+        return None
 
     def _current_deribit_regime_ratio(self, now_ms: int) -> float | None:
         divs = {
@@ -958,7 +1036,7 @@ class V5ELiveBot:
             if rej_src == "post_only_reject":
                 self._handle_post_only_reject(ws.spec.key, intent.side, float(meta["price"]), t_rej)
             else:
-                self._apply_cancel_cooldown(ws.spec.key, t_rej, t_rej, source=rej_src)
+                self._apply_cancel_cooldown(ws.spec.key, t_rej, t_rej, source=rej_src, side=intent.side)
             LOG.info("[LIVE 挂单被拒] %s %s @ %.0f¢: %s", ws.spec.key, intent.side.upper(), meta["price"] * 100, err)
         except Exception as err:
             armed = self._cancel_on_submit.pop(oh_low, None)
@@ -1038,21 +1116,33 @@ class V5ELiveBot:
         *,
         source: str = "",
         was_noop: bool = False,
+        side: str = "",
     ) -> None:
-        # HFT zero-artificial-delay cooldown policy (320 RPS tier):
+        # HFT cooldown policy (320 RPS tier):
         # 1) `was_noop=True` (order already off book, possibly filled): enforce 2000ms reconciliation blind lock
         #    until `_reconcile_post_cancel` confirms terminal status so we never double-buy.
         # 2) `post_only_reject`: wait for the next fresh Predict WS book frame (0ms unlock on WS push, 100ms max fallback)
         #    so we never spin against an identical stale WS snapshot.
         # 3) `rate_limit`: PredictApi.cooldown_left() already enforces exchange Retry-After.
-        # 4) All normal confirmed cancels (`removed`, non-noop): 0ms artificial delay; real-time shields govern re-entry.
+        # 4) Defensive shield cancels (`spot/book/perp/xex/dual_ext_shield`): 500ms SAME-SIDE-ONLY shock cooldown so we
+        #    don't immediately step back into the 2nd sweep wave, while opposite side & `chase_top` stay 0ms!
+        # 5) All non-shield cancels (`chase_top`/`drift`/`ttl`/`edge_decay`): 0ms artificial delay.
+        t_ref = cancel_done_ms if cancel_done_ms is not None else cancel_sent_ms
+        side_l = side.strip().lower()
+        if source:
+            self._last_cancel_info[spec_key] = (source, t_ref, side_l)
+        if source in SHIELD_CANCEL_SOURCES and side_l in ("up", "down") and SHIELD_SAME_SIDE_COOLDOWN_MS > 0:
+            key_s = (spec_key, side_l)
+            self._side_shield_cooldown_until_ms[key_s] = max(
+                self._side_shield_cooldown_until_ms.get(key_s, 0),
+                t_ref + SHIELD_SAME_SIDE_COOLDOWN_MS,
+            )
         if was_noop:
             blind = cancel_sent_ms + POST_CANCEL_BLIND_LOCK_MS
             base = (cancel_done_ms + POST_CANCEL_COOLDOWN_MS) if cancel_done_ms is not None else blind
             self._cooldown_until_ms[spec_key] = max(self._cooldown_until_ms.get(spec_key, 0), blind, base)
             return
         if source == "post_only_reject":
-            t_ref = cancel_done_ms if cancel_done_ms is not None else cancel_sent_ms
             if POST_ONLY_REJECT_FALLBACK_MS > 0:
                 self._reject_wait_book_until_ms[spec_key] = max(
                     self._reject_wait_book_until_ms.get(spec_key, 0),
@@ -1068,6 +1158,17 @@ class V5ELiveBot:
                     self._cooldown_until_ms.get(spec_key, 0),
                     cancel_done_ms + cd_ms,
                 )
+
+    def _active_shield_blocked_sides(self, spec_key: str, now_ms: int) -> set[str]:
+        out: set[str] = set()
+        for side_l in ("up", "down"):
+            until = self._side_shield_cooldown_until_ms.get((spec_key, side_l), 0)
+            if until > 0:
+                if now_ms < until:
+                    out.add(side_l)
+                else:
+                    self._side_shield_cooldown_until_ms.pop((spec_key, side_l), None)
+        return out
 
     def _apply_fill_cooldown(self, spec_key: str, fill_ms: int) -> None:
         if POST_FILL_COOLDOWN_MS > 0:
@@ -1180,7 +1281,8 @@ class V5ELiveBot:
                 return False
             self._cancelling_oids.add(oid)
         t_req = self.now_ms()
-        self._apply_cancel_cooldown(spec_key, t_req, source=source)
+        ord_side = str(order.get("side") or "")
+        self._apply_cancel_cooldown(spec_key, t_req, source=source, side=ord_side)
         try:
             ans = await self.api.remove_orders([oid])
             removed_s = set(ans["removed"])
@@ -1190,17 +1292,29 @@ class V5ELiveBot:
                 was_noop = oid in noop_s and oid not in removed_s
                 t_done = self.now_ms()
                 rtt = max(0, t_done - t_req)
-                self._apply_cancel_cooldown(spec_key, t_req, t_done, source=source, was_noop=was_noop)
+                self._apply_cancel_cooldown(spec_key, t_req, t_done, source=source, was_noop=was_noop, side=ord_side)
                 db_row = self.ledger.get_order(ohash)
                 if db_row is not None and str(db_row.get("status") or "") in TERMINAL_ORDER_STATUSES:
                     order["status"] = str(db_row["status"])
+                    # Keep terminal status untouched while preserving cancel HTTP timing for post-fill forensics.
+                    self.ledger.update_order(
+                        ohash,
+                        cancel_http_sent_ms=t_req,
+                        cancel_rtt_ms=rtt,
+                        cancel_ack_type=("noop" if was_noop else "removed"),
+                        cancel_source=(None if db_row.get("cancel_source") else source),
+                        cancel_reason=(None if db_row.get("cancel_reason") else reason),
+                        ctx_cancel_json=(None if db_row.get("ctx_cancel_json") else ctx_cancel_json),
+                    )
                     LOG.info(
                         "[LIVE 撤单跳过终态] #%s %s 已为终态 %s（并发同步已落账）",
                         oid, spec_key, db_row["status"],
                     )
                     return True
                 self.ledger.update_order(
-                    ohash, status="cancelled_pending_check", cancelled_ms=t_done, cancel_rtt_ms=rtt,
+                    ohash, status="cancelled_pending_check", cancel_http_sent_ms=t_req,
+                    cancelled_ms=t_done, cancel_rtt_ms=rtt,
+                    cancel_ack_type=("noop" if was_noop else "removed"),
                     cancel_source=source, cancel_reason=reason, ctx_cancel_json=ctx_cancel_json,
                     event="cancelled", now_ms=t_done, reserve_pending_cancel=was_noop,
                 )
@@ -1266,17 +1380,31 @@ class V5ELiveBot:
                 if is_inflight:
                     self._hash_cancelled_hashes.add(ohash)
                     self._cancel_on_submit.pop(ohash, None)
-                self._apply_cancel_cooldown(spec_key, t_req, t_done, source=source, was_noop=False)
+                self._apply_cancel_cooldown(
+                    spec_key, t_req, t_done, source=source, was_noop=False, side=str(order.get("side") or "")
+                )
                 db_row = self.ledger.get_order(ohash)
                 cur_st = str(db_row.get("status") or "") if db_row is not None else ""
                 if cur_st in (TERMINAL_ORDER_STATUSES | {"cancelled_pending_check"}):
                     order["status"] = cur_st
+                    if cur_st in TERMINAL_ORDER_STATUSES and db_row is not None and not db_row.get("cancel_http_sent_ms"):
+                        self.ledger.update_order(
+                            ohash,
+                            cancel_http_sent_ms=t_req,
+                            cancel_rtt_ms=rtt,
+                            cancel_ack_type="removed",
+                            cancel_source=(None if db_row.get("cancel_source") else source),
+                            cancel_reason=(None if db_row.get("cancel_reason") else reason),
+                            ctx_cancel_json=(None if db_row.get("ctx_cancel_json") else ctx_cancel_json),
+                        )
                     return True
                 tag_rsn = reason if ("哈希" in reason) else (f"{reason}(在途哈希抢撤)" if is_inflight else f"{reason}(哈希撤单)")
                 upd_kw: dict[str, Any] = dict(
                     status="cancelled_pending_check",
+                    cancel_http_sent_ms=t_req,
                     cancelled_ms=t_done,
                     cancel_rtt_ms=rtt,
+                    cancel_ack_type="removed",
                     cancel_source=source,
                     cancel_reason=tag_rsn,
                     ctx_cancel_json=ctx_cancel_json,
@@ -1339,7 +1467,7 @@ class V5ELiveBot:
             if db_r is not None and str(db_r.get("status") or "") in TERMINAL_ORDER_STATUSES:
                 o["status"] = str(db_r["status"])
                 continue
-            self._apply_cancel_cooldown(str(o["spec_key"]), now_ms, source=src)
+            self._apply_cancel_cooldown(str(o["spec_key"]), now_ms, source=src, side=str(o.get("side") or ""))
             if oid_c:
                 if oid_c in self._cancelling_oids:
                     continue
@@ -1438,14 +1566,25 @@ class V5ELiveBot:
                                 for o, src, rsn, is_np in confirmed:
                                     oh_c = str(o["order_hash"]).lower()
                                     self._clear_cancel_retry(oh_c)
-                                    self._apply_cancel_cooldown(str(o["spec_key"]), t_req, t_done, source=src, was_noop=is_np)
+                                    self._apply_cancel_cooldown(
+                                        str(o["spec_key"]), t_req, t_done, source=src, was_noop=is_np, side=str(o.get("side") or "")
+                                    )
                                     db_r = self.ledger.get_order(oh_c)
                                     if db_r is not None and str(db_r.get("status") or "") in TERMINAL_ORDER_STATUSES:
                                         o["status"] = str(db_r["status"])
+                                        self.ledger.update_order(
+                                            oh_c,
+                                            cancel_http_sent_ms=t_req,
+                                            cancel_rtt_ms=rtt,
+                                            cancel_ack_type=("noop" if is_np else "removed"),
+                                            cancel_source=(None if db_r.get("cancel_source") else src),
+                                            cancel_reason=(None if db_r.get("cancel_reason") else rsn),
+                                        )
                                         continue
                                     self.ledger.update_order(
                                         oh_c, status="cancelled_pending_check",
-                                        cancelled_ms=t_done, cancel_rtt_ms=rtt,
+                                        cancel_http_sent_ms=t_req, cancelled_ms=t_done, cancel_rtt_ms=rtt,
+                                        cancel_ack_type=("noop" if is_np else "removed"),
                                         cancel_source=src, cancel_reason=rsn,
                                         event="cancelled", now_ms=t_done,
                                         reserve_pending_cancel=is_np,
@@ -1534,11 +1673,20 @@ class V5ELiveBot:
         c_ms = int((db_row or {}).get("cancelled_ms") or order.get("cancelled_ms") or 0)
         delta = filled_now - prev_filled
 
+        mt = self._match_telemetry.pop(ohash, None) if delta > 1e-6 else None
+        ws_match_recv = int(mt["ws_match_recv_ms"]) if (mt and mt.get("ws_match_recv_ms") is not None) else None
+        exch_match_ms = int(mt["exchange_match_ms"]) if (mt and mt.get("exchange_match_ms") is not None) else None
+
         with self.ledger.batch():
             if delta > 1e-6:
                 fill_px = avg_p if avg_p is not None else float(order["price"])
                 ws = self.windows.get(str(order["spec_key"]))
                 book_mid = ws.book.side_mid(str(order["side"])) if (ws and ws.slug == order["slug"] and ws.book) else None
+                fill_ctx_j = (
+                    str(mt["ctx_fill_json"])
+                    if (mt and mt.get("ctx_fill_json"))
+                    else self._capture_fill_ctx_json(ws, str(order["slug"]), str(order["side"]), fill_px, now_ms)
+                )
                 self.ledger.record_fill(
                     order_hash=ohash,
                     order_id=oid,
@@ -1557,6 +1705,10 @@ class V5ELiveBot:
                     fill_book_mid=book_mid,
                     ctx_json=str(order.get("ctx_place_json") or "{}"),
                     fee_u=0.0,
+                    ctx_fill_json=fill_ctx_j,
+                    match_ms=ws_match_recv or now_ms,
+                    ws_match_recv_ms=ws_match_recv,
+                    exchange_match_ms=exch_match_ms,
                 )
                 self._apply_fill_cooldown(str(order["spec_key"]), now_ms)
                 LOG.info(
@@ -1594,12 +1746,14 @@ class V5ELiveBot:
             self.ledger.update_order(
                 ohash, order_id=oid or None, status=new_status,
                 filled_shares=max(prev_filled, filled_now), avg_fill_price=avg_p,
+                ws_match_recv_ms=ws_match_recv, exchange_match_ms=exch_match_ms,
                 final_checked_ms=final_checked,
                 event="reconciled" if (new_status != cur_status or delta > 1e-6) else "",
                 now_ms=now_ms,
             )
             if new_status in TERMINAL_ORDER_STATUSES:
                 self._clear_cancel_retry(ohash)
+                self._match_telemetry.pop(ohash, None)
 
     async def _reconcile_live_order(
         self, order: dict[str, Any], now_ms: int, *, open_list_complete: bool = False
@@ -1888,10 +2042,11 @@ class V5ELiveBot:
                     else:
                         with self.ledger.batch():
                             for o, src, rsn, cjson in cancel_batch:
-                                self._apply_cancel_cooldown(str(o["spec_key"]), now_ms, now_ms, source=src)
+                                self._apply_cancel_cooldown(str(o["spec_key"]), now_ms, now_ms, source=src, side=str(o.get("side") or ""))
                                 self.ledger.update_order(
                                     str(o["order_hash"]), status="cancelled", cancel_sent_ms=now_ms,
-                                    cancelled_ms=now_ms, cancel_rtt_ms=0, cancel_source=src,
+                                    cancel_http_sent_ms=now_ms, cancelled_ms=now_ms, cancel_rtt_ms=0,
+                                    cancel_ack_type="removed", cancel_source=src,
                                     cancel_reason=rsn, ctx_cancel_json=cjson, error=rsn,
                                     event="cancelled", now_ms=now_ms,
                                 )
@@ -2000,6 +2155,15 @@ class V5ELiveBot:
                 self._last_entry_ms[key] = now_p
                 self._last_entry_spot_mid[ctx.symbol] = ctx.spot_mid
                 walls_e = self._active_post_only_walls(key, now_p) if self.mode == "live" else {}
+                blocked_sides_e = self._active_shield_blocked_sides(key, now_p)
+                prev_ci = self._last_cancel_info.get(key)
+                place_extra_e: dict[str, Any] | None = None
+                if prev_ci is not None:
+                    place_extra_e = {
+                        "prev_cancel_src": prev_ci[0],
+                        "prev_cancel_gap_ms": max(0, now_p - prev_ci[1]),
+                        "prev_cancel_side": prev_ci[2],
+                    }
                 intent, note = evaluate_v5e_entry(
                     self.cfg,
                     ctx,
@@ -2012,6 +2176,8 @@ class V5ELiveBot:
                     p_up=p_up,
                     post_only_walls=walls_e,
                     allow_cross_ask_probe=(self.mode == "live"),
+                    blocked_sides=blocked_sides_e,
+                    place_extra=place_extra_e,
                 )
                 ws.last_status_note = note
                 if intent is None:
@@ -2170,10 +2336,18 @@ class V5ELiveBot:
                 mid = ws.book.side_mid(str(fl["side"]))
                 if mid is None:
                     continue
-                age = now_ms - int(fl["fill_ms"])
+                ref_ms = int(fl.get("match_ms") or fl["fill_ms"])
+                age = now_ms - ref_ms
                 mo_c = (mid - float(fl["price"])) * 100.0
                 if fl["markout_5s_c"] is None and age >= 5_000:
-                    self.ledger.update_markout(int(fl["fill_id"]), 5, mo_c)
+                    tk_m = self.spot.ticks.get(ws.spec.symbol)
+                    self.ledger.update_markout(
+                        int(fl["fill_id"]),
+                        5,
+                        mo_c,
+                        spot_mid=(tk_m.mid if tk_m is not None else None),
+                        book_mid=mid,
+                    )
                 if fl["markout_30s_c"] is None and age >= 30_000:
                     self.ledger.update_markout(int(fl["fill_id"]), 30, mo_c)
                 if fl.get("markout_120s_c") is None and age >= 120_000:

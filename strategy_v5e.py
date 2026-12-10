@@ -77,6 +77,8 @@ CANCEL_BOOK_L1_MIN_PEAK = 50.0  # 巨鲸陪跑峰深度底线（并 >= 3x 自身
 CANCEL_XEX_BPS = -1.2
 ENTRY_PERP_BPS = -1.0           # 入场永续逆向拦截线（与撤单 -1.5bp 拉开 0.5bp 滞回死区）
 CANCEL_PERP_BPS = -1.5
+CANCEL_DUAL_EXT_LEAD_BPS = -0.50  # 双所共振提前撤：币安永续与 OKX/Bybit 同时逆向 <= -0.50bp
+CANCEL_DUAL_EXT_DROP_BPS = -0.30  # 且相对挂单瞬间，两所实际价格均已新跌 <= -0.30bp（防刚挂即自撤乒乓）
 ENTRY_PERP_OBI = -0.50          # 入场永续深度+OFI 拦截线（与撤单 -0.65/-0.50 拉开滞回死区，根治 0.2s 边界乒乓）
 ENTRY_PERP_OFI = -0.35
 CANCEL_PERP_OBI = -0.65
@@ -89,7 +91,11 @@ CANCEL_DRIFT_PX = 0.02
 
 ENTRY_THROTTLE_MS = 0           # 零人为发单延迟（320 RPS 高频配额，事件驱动立即抢队首）
 POST_CANCEL_BLIND_LOCK_MS = 2_000  # 仅用于 noop 未知成交撤单的兜底盲锁（即时对账确认后立刻解锁）
-POST_CANCEL_COOLDOWN_MS = 0     # 正常确认撤单零冷静期，由 6 道实时状态盾挡毒流
+POST_CANCEL_COOLDOWN_MS = 0     # 市场级全撤冷静期保持 0ms（允许反方向及追价/退格 0ms 抢队首）
+SHIELD_SAME_SIDE_COOLDOWN_MS = 500  # 仅防御盾撤单后的同向超短冷静期（避第二波刀口；反方向/chase_top/退格均 0ms）
+SHIELD_CANCEL_SOURCES: frozenset[str] = frozenset({
+    "spot_shield", "book_shield", "perp_shield", "xex_shield", "dual_ext_shield",
+})
 NON_SHOCK_CANCEL_COOLDOWN_MS = 0
 NON_SHOCK_CANCEL_SOURCES: frozenset[str] = frozenset({"drift", "ttl", "chase_top"})
 POST_FILL_COOLDOWN_MS = 0       # 成交后零人为冷静期，由 6 道实时状态盾 + max_fills 风控笼把关
@@ -192,6 +198,9 @@ class MarketContext:
     mom_10s_bps: float | None
     book: OrderBook | None
     l1_state: L1PullState
+    spot_exch_ms: int | None = None
+    perp_recv_ms: int | None = None
+    xex_recv_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -339,7 +348,15 @@ def check_v5e_physics_shield(ctx: MarketContext, side_sign: int, left_s: float) 
     )
 
 
-def build_feature_snapshot_json(ctx: MarketContext, now_ms: int, p_up: float | None, side_sign: int, px: float) -> str:
+def build_feature_snapshot_json(
+    ctx: MarketContext,
+    now_ms: int,
+    p_up: float | None,
+    side_sign: int,
+    px: float,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> str:
     bk = ctx.book
     sb, sa, sm, l1d = side_book(bk, side_sign) if bk is not None else (0.0, 0.0, 0.0, 0.0)
     p_side = (p_up if side_sign > 0 else (1.0 - p_up)) if p_up is not None else None
@@ -352,11 +369,16 @@ def build_feature_snapshot_json(ctx: MarketContext, now_ms: int, p_up: float | N
         deribit_regime_ratio=ctx.deribit_regime_ratio,
         vol_shape_ratio=ctx.vol_shape_ratio,
     )
-    payload = {
+    payload: dict[str, Any] = {
         "ts": now_ms,
         "left_s": round(max(0.0, (ctx.end_ms - now_ms) / 1000.0), 1),
         "px": round(px, 4),
         "spot_mid": round(ctx.spot_mid, 6) if (math.isfinite(ctx.spot_mid) and ctx.spot_mid > 0.0) else None,
+        "spot_age_ms": max(0, now_ms - int(ctx.spot_recv_ms)) if ctx.spot_recv_ms else None,
+        "spot_exch_ms": int(ctx.spot_exch_ms) if ctx.spot_exch_ms else None,
+        "perp_age_ms": max(0, now_ms - int(ctx.perp_recv_ms)) if ctx.perp_recv_ms else None,
+        "xex_age_ms": max(0, now_ms - int(ctx.xex_recv_ms)) if ctx.xex_recv_ms else None,
+        "book_age_ms": max(0, now_ms - int(bk.fetched_ms)) if (bk is not None and bk.fetched_ms) else None,
         "imp_c": round((px - sb) * 100.0, 1) if sb > 0 else 0.0,
         "s_bid": round(sb, 4),
         "s_ask": round(sa, 4),
@@ -381,6 +403,8 @@ def build_feature_snapshot_json(ctx: MarketContext, now_ms: int, p_up: float | N
         "l1_pull": round(l1_pull, 3) if l1_pull is not None else None,
         "p_obi": round((bk.obi(3) or 0.0) * side_sign, 3) if bk is not None else None,
     }
+    if extra:
+        payload.update(extra)
     return json.dumps(payload, separators=(",", ":"))
 
 
@@ -419,6 +443,8 @@ def evaluate_v5e_cancel(
     # Extract placement baseline (`p_spot` and `spot_mid`) from ctx_place_json (zero schema change)
     p_spot_at_place: float | None = None
     spot_at_place: float | None = None
+    perp_at_place: float | None = None
+    xex_at_place: float | None = None
     raw_ctx_place = order.get("ctx_place_json")
     if raw_ctx_place:
         try:
@@ -430,9 +456,17 @@ def evaluate_v5e_cancel(
                 v_sm = parsed_ctx.get("spot_mid")
                 if v_sm is not None and math.isfinite(float(v_sm)) and float(v_sm) > 0.0:
                     spot_at_place = float(v_sm)
+                v_pl = parsed_ctx.get("perp_lead")
+                if v_pl is not None and math.isfinite(float(v_pl)):
+                    perp_at_place = float(v_pl)
+                v_xl = parsed_ctx.get("xex")
+                if v_xl is not None and math.isfinite(float(v_xl)):
+                    xex_at_place = float(v_xl)
         except Exception:
             p_spot_at_place = None
             spot_at_place = None
+            perp_at_place = None
+            xex_at_place = None
     if p_spot_at_place is None:
         p_spot_at_place = p_at_place
     p_spot_up_now = compute_v5e_p_spot_up(ctx, now_ms)
@@ -467,6 +501,27 @@ def evaluate_v5e_cancel(
         return CancelSignal("perp_shield", f"永续逆向脉冲({perp_s:+.2f}bp)", True)
     if (p_obi_s is not None and p_obi_s <= CANCEL_PERP_OBI) and (p_ofi_s is not None and p_ofi_s <= CANCEL_PERP_OFI):
         return CancelSignal("perp_shield", f"永续深度+OFI逆向翻转({p_obi_s:+.2f}/{p_ofi_s:+.2f})", True)
+    # Dual-venue consensus NEW drop after placement: catches Binance Perp + OKX/Bybit co-dropping [-1.2..-0.5bp]
+    # BEFORE Binance spot ticks or book_shield sees the post-sweep empty L1 (delta check prevents post-entry ping-pong).
+    if (
+        spot_drop_bps is not None
+        and perp_at_place is not None
+        and xex_at_place is not None
+        and xex_s is not None
+    ):
+        d_perp_bps = spot_drop_bps + (perp_s - perp_at_place)
+        d_xex_bps = spot_drop_bps + (xex_s - xex_at_place)
+        if (
+            perp_s <= CANCEL_DUAL_EXT_LEAD_BPS
+            and xex_s <= CANCEL_DUAL_EXT_LEAD_BPS
+            and d_perp_bps <= CANCEL_DUAL_EXT_DROP_BPS
+            and d_xex_bps <= CANCEL_DUAL_EXT_DROP_BPS
+        ):
+            return CancelSignal(
+                "dual_ext_shield",
+                f"永续+跨所共振新跌(perp={perp_s:+.2f}/Δ{d_perp_bps:+.2f}bp xex={xex_s:+.2f}/Δ{d_xex_bps:+.2f}bp)",
+                True,
+            )
     if (
         (mom3_s is not None and mom3_s <= CANCEL_MOM3_BPS)
         or (spot_drop_bps is not None and spot_drop_bps <= CANCEL_SPOT_DROP_BPS)
@@ -552,6 +607,8 @@ def evaluate_v5e_entry(
     p_up: float | None = None,
     post_only_walls: dict[str, float] | None = None,
     allow_cross_ask_probe: bool = True,
+    blocked_sides: set[str] | frozenset[str] | None = None,
+    place_extra: dict[str, Any] | None = None,
 ) -> tuple[EntryIntent | None, str]:
     """Evaluate exact V5-E entry + Risk Cage. Returns (EntryIntent or None, human_reason)."""
     tf_l = (ctx.tf or "").lower()
@@ -611,6 +668,9 @@ def evaluate_v5e_entry(
     for s, (sb, sa, sm, l1d) in side_books.items():
         side_str = "up" if s > 0 else "down"
         side_lbl = "UP" if s > 0 else "DN"
+        if blocked_sides and side_str in blocked_sides:
+            reject_notes.append(f"{side_lbl} 防御盾同向冷静期({SHIELD_SAME_SIDE_COOLDOWN_MS}ms)")
+            continue
         p_side = p_up if s > 0 else (1.0 - p_up)
 
         # 防呆③：模型价相对盘口中价超 5.0¢ 直接停手（挡突发波动 HAR 滞后，不误杀宽盘口价差）
@@ -715,7 +775,7 @@ def evaluate_v5e_entry(
         )
 
     side_str = "up" if chosen_s > 0 else "down"
-    ctx_json = build_feature_snapshot_json(ctx, now_ms, p_up, chosen_s, exact_px)
+    ctx_json = build_feature_snapshot_json(ctx, now_ms, p_up, chosen_s, exact_px, extra=place_extra)
     return EntryIntent(
         spec_key=ctx.spec_key,
         slug=ctx.slug,

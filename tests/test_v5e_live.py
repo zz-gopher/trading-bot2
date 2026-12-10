@@ -3480,5 +3480,367 @@ class TestRemoveByHashDoubleInsurance(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestForensicHardening123(unittest.TestCase):
+    """Tests for Items 1 (shield-only 500ms same-side cooldown), 2 (dual_ext_shield), and 3 (zero-overhead telemetry)."""
+
+    def test_item1_shield_only_500ms_same_side_cooldown_and_zero_delay_opposite_or_chase(self) -> None:
+        from strategy_v5e import SHIELD_CANCEL_SOURCES, SHIELD_SAME_SIDE_COOLDOWN_MS
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+            bot = V5ELiveBot(cfg)
+            try:
+                t0 = 1_700_000_300_000
+                # 1) All 5 defensive shields lock ONLY (spec_key, side) for 500ms and leave market-wide cooldown at 0!
+                for idx, src in enumerate(sorted(SHIELD_CANCEL_SOURCES)):
+                    bot._side_shield_cooldown_until_ms.clear()
+                    bot._cooldown_until_ms.clear()
+                    t_c = t0 + idx * 1000
+                    bot._apply_cancel_cooldown("BTC-15M", t_c, t_c + 40, source=src, side="up")
+                    self.assertEqual(bot._cooldown_until_ms.get("BTC-15M", 0), 0, f"{src} must not market-lock")
+                    self.assertEqual(
+                        bot._side_shield_cooldown_until_ms.get(("BTC-15M", "up")),
+                        t_c + 40 + SHIELD_SAME_SIDE_COOLDOWN_MS,
+                    )
+                    self.assertEqual(bot._active_shield_blocked_sides("BTC-15M", t_c + 40), {"up"})
+                    self.assertEqual(bot._active_shield_blocked_sides("BTC-15M", t_c + 40 + 499), {"up"})
+                    self.assertNotIn("down", bot._active_shield_blocked_sides("BTC-15M", t_c + 40))
+                    # Exactly at +500ms -> unlocked and evicted
+                    self.assertEqual(bot._active_shield_blocked_sides("BTC-15M", t_c + 40 + 500), set())
+
+                # 2) Non-shield cancels (`chase_top`, `drift`, `ttl`, `edge_decay`, `post_only_reject`) stay 0ms both sides!
+                bot._side_shield_cooldown_until_ms.clear()
+                for src in ("chase_top", "drift", "ttl", "edge_decay", "post_only_reject"):
+                    bot._apply_cancel_cooldown("BTC-15M", t0, t0 + 30, source=src, side="up")
+                    self.assertEqual(bot._active_shield_blocked_sides("BTC-15M", t0 + 30), set(), f"{src} must be 0ms")
+                self.assertEqual(bot._last_cancel_info["BTC-15M"][0], "post_only_reject")
+
+                # 3) evaluate_v5e_entry blocks ONLY blocked_sides and allows opposite side immediately + embeds place_extra!
+                # UP has healthy model edge (~3.0c, within 5.0c model-vs-mid guard); blocking "up" rejects entry.
+                ctx_up = _make_ctx(now_ms=t0, spot_mid=50_050.0, up_bid=0.63, up_ask=0.65)
+                intent_ok, note_ok = evaluate_v5e_entry(
+                    cfg, ctx_up, t0,
+                    market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                    unsettled_risk_usd=0.0, cum_realized_pnl=0.0,
+                    place_extra={"prev_cancel_src": "chase_top", "prev_cancel_gap_ms": 120, "prev_cancel_side": "up"},
+                )
+                self.assertIsNotNone(intent_ok, f"expected valid UP entry, got note={note_ok}")
+                assert intent_ok is not None
+                self.assertEqual(intent_ok.side, "up")
+                snap_ok = json.loads(intent_ok.ctx_json)
+                self.assertEqual(snap_ok.get("prev_cancel_src"), "chase_top")
+                self.assertEqual(snap_ok.get("prev_cancel_gap_ms"), 120)
+                self.assertEqual(snap_ok.get("prev_cancel_side"), "up")
+
+                intent_blk, note_blk = evaluate_v5e_entry(
+                    cfg, ctx_up, t0,
+                    market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                    unsettled_risk_usd=0.0, cum_realized_pnl=0.0,
+                    blocked_sides={"up"},
+                )
+                self.assertIsNone(intent_blk)
+                self.assertIn("防御盾同向冷静期", note_blk)
+
+                # Blocking "down" does NOT delay "up" entry (opposite side = 0ms)!
+                intent_opp, _ = evaluate_v5e_entry(
+                    cfg, ctx_up, t0,
+                    market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                    unsettled_risk_usd=0.0, cum_realized_pnl=0.0,
+                    blocked_sides={"down"},
+                )
+                self.assertIsNotNone(intent_opp)
+                assert intent_opp is not None
+                self.assertEqual(intent_opp.side, "up")
+            finally:
+                bot.close()
+
+    def test_item2_dual_ext_shield_new_drop_vs_static_entry_anti_pingpong(self) -> None:
+        from strategy_v5e import build_feature_snapshot_json
+
+        t0 = 1_700_000_300_000
+        # Place UP order when perp_lead=+0.10, xex=+0.10 (quiet neutral external feeds)
+        ctx_place = _make_ctx(
+            now_ms=t0, spot_mid=50_080.0, perp_lead_bps=0.10, xex_lead_bps=0.10,
+            mom_3s_bps=0.0, perp_obi_5=0.0, perp_ofi_5s=0.0, up_bid=0.60, up_ask=0.62,
+        )
+        p_up0 = compute_v5e_p_up(ctx_place, t0)
+        assert p_up0 is not None
+        snap_place = build_feature_snapshot_json(ctx_place, t0, p_up0, 1, 0.61)
+        order_up = {
+            "slug": ctx_place.slug,
+            "side": "up", "price": 0.61, "created_ms": t0, "model_p_at_place": p_up0,
+            "placed_bid": 0.60, "placed_ask": 0.62, "ctx_place_json": snap_place,
+        }
+
+        # 1) Both perp & xex drop NEWLY to -0.55bp (dPerp=-0.65bp, dXex=-0.65bp) while spot is still flat -> fires dual_ext_shield!
+        ctx_drop = _make_ctx(
+            now_ms=t0 + 400, spot_mid=50_080.0, perp_lead_bps=-0.55, xex_lead_bps=-0.55,
+            mom_3s_bps=0.0, perp_obi_5=0.0, perp_ofi_5s=0.0, up_bid=0.60, up_ask=0.62,
+        )
+        sig_drop = evaluate_v5e_cancel(order_up, ctx_drop, t0 + 400, compute_v5e_p_up(ctx_drop, t0 + 400), is_book_event=False)
+        self.assertIsNotNone(sig_drop)
+        assert sig_drop is not None
+        self.assertEqual(sig_drop.source, "dual_ext_shield")
+        self.assertTrue(sig_drop.shock)
+
+        # 2) Single-venue drop only (perp=-0.80, xex=+0.20) -> does NOT trigger dual_ext_shield
+        ctx_single = _make_ctx(
+            now_ms=t0 + 400, spot_mid=50_080.0, perp_lead_bps=-0.80, xex_lead_bps=0.20,
+            mom_3s_bps=0.0, perp_obi_5=0.0, perp_ofi_5s=0.0, up_bid=0.60, up_ask=0.62,
+        )
+        self.assertIsNone(evaluate_v5e_cancel(order_up, ctx_single, t0 + 400, compute_v5e_p_up(ctx_single, t0 + 400), is_book_event=False))
+
+        # 3) Anti-ping-pong: order placed while BOTH were ALREADY -0.60bp -> staying at -0.60 or -0.75 must NOT cancel!
+        ctx_stat_place = _make_ctx(
+            now_ms=t0, spot_mid=50_080.0, perp_lead_bps=-0.60, xex_lead_bps=-0.60,
+            mom_3s_bps=0.0, perp_obi_5=0.0, perp_ofi_5s=0.0, up_bid=0.60, up_ask=0.62,
+        )
+        p_up_stat = compute_v5e_p_up(ctx_stat_place, t0)
+        assert p_up_stat is not None
+        order_stat = {
+            "slug": ctx_stat_place.slug,
+            "side": "up", "price": 0.61, "created_ms": t0, "model_p_at_place": p_up_stat,
+            "placed_bid": 0.60, "placed_ask": 0.62,
+            "ctx_place_json": build_feature_snapshot_json(ctx_stat_place, t0, p_up_stat, 1, 0.61),
+        }
+        ctx_stat_same = _make_ctx(
+            now_ms=t0 + 300, spot_mid=50_080.0, perp_lead_bps=-0.60, xex_lead_bps=-0.60,
+            mom_3s_bps=0.0, perp_obi_5=0.0, perp_ofi_5s=0.0, up_bid=0.60, up_ask=0.62,
+        )
+        self.assertIsNone(evaluate_v5e_cancel(order_stat, ctx_stat_same, t0 + 300, compute_v5e_p_up(ctx_stat_same, t0 + 300), is_book_event=False))
+
+        ctx_stat_tiny = _make_ctx(
+            now_ms=t0 + 350, spot_mid=50_080.0, perp_lead_bps=-0.75, xex_lead_bps=-0.75,
+            mom_3s_bps=0.0, perp_obi_5=0.0, perp_ofi_5s=0.0, up_bid=0.60, up_ask=0.62,
+        )
+        self.assertIsNone(evaluate_v5e_cancel(order_stat, ctx_stat_tiny, t0 + 350, compute_v5e_p_up(ctx_stat_tiny, t0 + 350), is_book_event=False))
+
+        # Genuine further drop of -0.35bp from -0.60 -> -0.95 triggers dual_ext_shield!
+        ctx_stat_more = _make_ctx(
+            now_ms=t0 + 400, spot_mid=50_080.0, perp_lead_bps=-0.95, xex_lead_bps=-0.95,
+            mom_3s_bps=0.0, perp_obi_5=0.0, perp_ofi_5s=0.0, up_bid=0.60, up_ask=0.62,
+        )
+        sig_more = evaluate_v5e_cancel(order_stat, ctx_stat_more, t0 + 400, compute_v5e_p_up(ctx_stat_more, t0 + 400), is_book_event=False)
+        self.assertIsNotNone(sig_more)
+        assert sig_more is not None
+        self.assertEqual(sig_more.source, "dual_ext_shield")
+
+        # 4) Symmetry check on DOWN side (adverse move = perp & xex jumping UP to +0.55bp)
+        ctx_dn_place = _make_ctx(
+            now_ms=t0, spot_mid=49_920.0, perp_lead_bps=-0.10, xex_lead_bps=-0.10,
+            mom_3s_bps=0.0, perp_obi_5=0.0, perp_ofi_5s=0.0, up_bid=0.38, up_ask=0.40,
+        )
+        p_up_dn = compute_v5e_p_up(ctx_dn_place, t0)
+        assert p_up_dn is not None
+        order_dn = {
+            "slug": ctx_dn_place.slug,
+            "side": "down", "price": 0.61, "created_ms": t0, "model_p_at_place": 1.0 - p_up_dn,
+            "placed_bid": 0.60, "placed_ask": 0.62,
+            "ctx_place_json": build_feature_snapshot_json(ctx_dn_place, t0, p_up_dn, -1, 0.61),
+        }
+        ctx_dn_adv = _make_ctx(
+            now_ms=t0 + 400, spot_mid=49_920.0, perp_lead_bps=0.55, xex_lead_bps=0.55,
+            mom_3s_bps=0.0, perp_obi_5=0.0, perp_ofi_5s=0.0, up_bid=0.38, up_ask=0.40,
+        )
+        sig_dn = evaluate_v5e_cancel(order_dn, ctx_dn_adv, t0 + 400, compute_v5e_p_up(ctx_dn_adv, t0 + 400), is_book_event=False)
+        self.assertIsNotNone(sig_dn)
+        assert sig_dn is not None
+        self.assertEqual(sig_dn.source, "dual_ext_shield")
+
+    def test_item3_legacy_db_migration_ws_match_capture_and_match_ms_markout(self) -> None:
+        from feeds import SpotTick
+
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            db_path = data_dir / "v5e_ledger.db"
+            # Build a legacy SQLite DB missing all 10 new telemetry columns
+            con = sqlite3.connect(str(db_path))
+            con.executescript("""
+                CREATE TABLE orders (
+                    order_hash TEXT PRIMARY KEY, order_id TEXT, salt TEXT, mode TEXT, strategy TEXT,
+                    slug TEXT, market_id TEXT, spec_key TEXT, asset TEXT, tf TEXT, start_ms INTEGER,
+                    side TEXT, price REAL, shares REAL, notional_u REAL, created_ms INTEGER,
+                    place_rtt_ms INTEGER, active_ms INTEGER, cancel_sent_ms INTEGER, cancel_rtt_ms INTEGER,
+                    cancelled_ms INTEGER, cancel_source TEXT, cancel_reason TEXT, inflight_cancel INTEGER DEFAULT 0,
+                    expiry_ms INTEGER, status TEXT, filled_shares REAL DEFAULT 0, avg_fill_price REAL,
+                    model_p_at_place REAL, edge_at_place_c REAL, placed_bid REAL, placed_ask REAL,
+                    ctx_place_json TEXT, ctx_cancel_json TEXT, error TEXT, updated_ms INTEGER, final_checked_ms INTEGER
+                );
+                CREATE TABLE fills (
+                    fill_id INTEGER PRIMARY KEY AUTOINCREMENT, order_hash TEXT, order_id TEXT, mode TEXT,
+                    strategy TEXT, slug TEXT, spec_key TEXT, asset TEXT, tf TEXT, side TEXT, fill_ms INTEGER,
+                    shares REAL, price REAL, notional_u REAL, fee_u REAL DEFAULT 0, source TEXT,
+                    place_rtt_ms INTEGER, fill_book_mid REAL, slip_at_fill_c REAL, is_hard_fill INTEGER DEFAULT 0,
+                    markout_5s_c REAL, markout_30s_c REAL, outcome TEXT, realized_pnl_u REAL, ctx_json TEXT
+                );
+            """)
+            con.commit()
+            con.close()
+
+            cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+            bot = V5ELiveBot(cfg)
+            bot.mode = "live"
+            try:
+                # 1) Verify schema migration added every new column cleanly
+                ord_cols = {r[1] for r in bot.ledger.conn.execute("PRAGMA table_info(orders)").fetchall()}
+                fill_cols = {r[1] for r in bot.ledger.conn.execute("PRAGMA table_info(fills)").fetchall()}
+                self.assertTrue({"cancel_http_sent_ms", "cancel_ack_type", "ws_match_recv_ms", "exchange_match_ms"}.issubset(ord_cols))
+                self.assertTrue(
+                    {"markout_120s_c", "markout_5s_spot_mid", "markout_5s_book_mid", "ctx_fill_json", "match_ms", "ws_match_recv_ms", "exchange_match_ms"}.issubset(fill_cols)
+                )
+
+                t_place = 1_700_000_300_000
+                spec = ALL_SPECS["BTC-15M"]
+                st_ms, en_ms = spec.current_window(t_place)
+                slug = spec.slug_of(st_ms)
+                ws = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug, line=50_000.0)
+                ws.book = OrderBook("m1", ((0.60, 120.0),), ((0.62, 120.0),), fetched_ms=t_place + 480, source="ws")
+                ws.l1_state.update(ws.book, t_place + 480)
+                bot.windows["BTC-15M"] = ws
+                bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, t_place)
+
+                # Seed live feeds with realistic timestamps for feed-age telemetry
+                t_match = t_place + 500
+                bot.spot.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_079.5, 50_080.5, 50_080.0, t_match - 12, 1.0, 1.0, t_match - 18)
+                bot.perp.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_080.0, 50_081.0, 50_080.5, t_match - 9, 1.0, 1.0, t_match - 15)
+                bot.xex._ext_px[("okx", "BTCUSDT")] = (50_079.0, t_match - 25)
+
+                oh = "0x" + "f1" * 32
+                bot.ledger.record_order_prepared(
+                    order_hash=oh, salt=501, mode="live", strategy=STRATEGY_ID,
+                    slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                    start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                    created_ms=t_place, expiry_ms=en_ms + 60_000, model_p_at_place=0.64,
+                    edge_at_place_c=4.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                )
+                bot.ledger.update_order(oh, order_id="oid-m1", status="open", now_ms=t_place + 20)
+
+                # Stub _schedule_ws_reconcile so _on_wallet_event doesn't need an active event loop here
+                reconcile_calls: list[str] = []
+                bot._schedule_ws_reconcile = lambda row, ts: reconcile_calls.append(str(row["order_hash"]))  # type: ignore[method-assign]
+
+                # 2) Wallet WS match event captures telemetry purely in memory (0 SQLite writes!)
+                exch_ts = t_match - 35
+                bot._on_wallet_event(
+                    {"type": "orderTransactionSubmitted", "orderHash": oh, "orderId": "oid-m1", "timestamp": exch_ts},
+                    t_match,
+                )
+                self.assertEqual(reconcile_calls, [oh])
+                self.assertIn(oh, bot._match_telemetry)
+                ord_before_rec = bot.ledger.get_order(oh)
+                assert ord_before_rec is not None
+                self.assertIsNone(ord_before_rec.get("ws_match_recv_ms"))  # Zero SQLite write in WS callback!
+
+                # 3) Reconcile arrives 1800ms LATER -> persists match_ms=t_match + ctx_fill_json in existing batch
+                t_reconcile = t_match + 1_800
+                bot._apply_live_order_row(
+                    ord_before_rec,
+                    {"status": "FILLED", "amountFilled": str(int(2.5 * 10**18)), "id": "oid-m1"},
+                    t_reconcile,
+                )
+                self.assertNotIn(oh, bot._match_telemetry)
+                ord_after = bot.ledger.get_order(oh)
+                assert ord_after is not None
+                self.assertEqual(ord_after["ws_match_recv_ms"], t_match)
+                self.assertEqual(ord_after["exchange_match_ms"], exch_ts)
+
+                fill_row = dict(bot.ledger.conn.execute("SELECT * FROM fills WHERE order_hash = ?", (oh,)).fetchone())
+                self.assertEqual(fill_row["fill_ms"], t_reconcile)
+                self.assertEqual(fill_row["match_ms"], t_match)
+                self.assertEqual(fill_row["ws_match_recv_ms"], t_match)
+                self.assertEqual(fill_row["exchange_match_ms"], exch_ts)
+                ctx_f = json.loads(fill_row["ctx_fill_json"])
+                self.assertAlmostEqual(ctx_f["spot_mid"], 50_080.0, places=2)
+                self.assertEqual(ctx_f["spot_age_ms"], 12)
+                self.assertEqual(ctx_f["spot_exch_ms"], t_match - 18)
+                self.assertEqual(ctx_f["perp_age_ms"], 9)
+                self.assertEqual(ctx_f["xex_age_ms"], 25)
+                self.assertEqual(ctx_f["book_age_ms"], 20)
+
+                # 4) Markout anchors to match_ms (t_match + 5100 is >=5s from match_ms even though only 3.3s from fill_ms!)
+                t_mo5 = t_match + 5_100
+                ws.book = OrderBook("m1", ((0.64, 100.0),), ((0.66, 100.0),), fetched_ms=t_mo5, source="ws")
+                bot.spot.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_119.5, 50_120.5, 50_120.0, t_mo5 - 5, 1.0, 1.0, t_mo5 - 10)
+                bot.now_ms = lambda: t_mo5  # type: ignore[method-assign]
+                bot.backfill_markouts()
+
+                fill_mo = dict(bot.ledger.conn.execute("SELECT * FROM fills WHERE order_hash = ?", (oh,)).fetchone())
+                self.assertAlmostEqual(float(fill_mo["markout_5s_c"]), 5.0, places=2)  # 0.65 - 0.60 = +5.0c
+                self.assertAlmostEqual(float(fill_mo["markout_5s_spot_mid"]), 50_120.0, places=2)
+                self.assertAlmostEqual(float(fill_mo["markout_5s_book_mid"]), 0.65, places=4)
+            finally:
+                bot.close()
+
+    def test_item3_cancel_http_telemetry_preserved_even_on_terminal_filled_race(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                try:
+                    now_ms = bot.now_ms()
+                    spec = ALL_SPECS["BTC-15M"]
+                    st_ms, en_ms = spec.current_window(now_ms)
+                    slug = spec.slug_of(st_ms)
+                    bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+
+                    # Case A: Bucket-B race — order hits terminal `filled` while remove_orders() is in flight!
+                    oh_race = "0x" + "a7" * 32
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_race, salt=601, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms - 500, expiry_ms=en_ms + 60_000, model_p_at_place=0.63,
+                        edge_at_place_c=3.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh_race, order_id="oid-race-b", status="open", now_ms=now_ms - 450)
+
+                    async def _racing_rm(_ids: list[str]) -> dict[str, list[str]]:
+                        bot.ledger.update_order(oh_race, status="filled", filled_shares=2.5, final_checked_ms=now_ms, now_ms=now_ms)
+                        return {"removed": [], "noop": ["oid-race-b"]}
+
+                    bot.api.remove_orders = _racing_rm  # type: ignore[method-assign]
+                    ord_a = bot.ledger.get_order(oh_race)
+                    assert ord_a is not None
+                    await bot._cancel_single_live_oid(ord_a, "dual_ext_shield", "竞态测试", now_ms, ctx_cancel_json='{"spot_mid":50050}')
+                    row_a = bot.ledger.get_order(oh_race)
+                    assert row_a is not None
+                    self.assertEqual(row_a["status"], "filled")  # NEVER downgraded!
+                    self.assertIsNotNone(row_a["cancel_http_sent_ms"])
+                    self.assertEqual(row_a["cancel_ack_type"], "noop")
+                    self.assertEqual(row_a["cancel_source"], "dual_ext_shield")
+                    self.assertEqual(row_a["ctx_cancel_json"], '{"spot_mid":50050}')
+
+                    # Case B: Normal confirmed cancel records cancel_ack_type="removed" + cancel_http_sent_ms
+                    oh_ok = "0x" + "b8" * 32
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_ok, salt=602, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="down", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms - 500, expiry_ms=en_ms + 60_000, model_p_at_place=0.63,
+                        edge_at_place_c=3.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh_ok, order_id="oid-ok-rm", status="open", now_ms=now_ms - 450)
+
+                    async def _ok_rm(ids: list[str]) -> dict[str, list[str]]:
+                        return {"removed": list(ids), "noop": []}
+
+                    bot.api.remove_orders = _ok_rm  # type: ignore[method-assign]
+                    ord_b = bot.ledger.get_order(oh_ok)
+                    assert ord_b is not None
+                    await bot._cancel_single_live_oid(ord_b, "spot_shield", "正常快撤", now_ms)
+                    row_b = bot.ledger.get_order(oh_ok)
+                    assert row_b is not None
+                    self.assertEqual(row_b["status"], "cancelled_pending_check")
+                    self.assertIsNotNone(row_b["cancel_http_sent_ms"])
+                    self.assertEqual(row_b["cancel_ack_type"], "removed")
+                    self.assertEqual(row_b["cancel_source"], "spot_shield")
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
