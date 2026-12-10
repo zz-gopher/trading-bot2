@@ -3834,8 +3834,95 @@ class TestForensicHardening123(unittest.TestCase):
                     assert row_b is not None
                     self.assertEqual(row_b["status"], "cancelled_pending_check")
                     self.assertIsNotNone(row_b["cancel_http_sent_ms"])
+                    self.assertIsNotNone(row_b["cancel_sent_ms"])
                     self.assertEqual(row_b["cancel_ack_type"], "removed")
                     self.assertEqual(row_b["cancel_source"], "spot_shield")
+
+                    # Case C: Nested details.timestamp ISO string parsing + multi-order batch cancel preserves ctx_cancel_json!
+                    iso_ts = bot._parse_event_ts_ms({"type": "orderTransactionSubmitted", "details": {"timestamp": "2026-12-10T07:00:00.250Z"}})
+                    self.assertIsNotNone(iso_ts)
+                    self.assertEqual(iso_ts % 1000, 250)
+                    self.assertIsNone(bot._parse_event_ts_ms({"timestamp": True}))
+
+                    oh_b1 = "0x" + "c1" * 32
+                    oh_b2 = "0x" + "c2" * 32
+                    for oh_x, salt_x, oid_x in ((oh_b1, 603, "oid-batch-1"), (oh_b2, 604, "oid-batch-2")):
+                        bot.ledger.record_order_prepared(
+                            order_hash=oh_x, salt=salt_x, mode="live", strategy=STRATEGY_ID,
+                            slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                            start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                            created_ms=now_ms - 500, expiry_ms=en_ms + 60_000, model_p_at_place=0.63,
+                            edge_at_place_c=3.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                        )
+                        bot.ledger.update_order(oh_x, order_id=oid_x, status="open", now_ms=now_ms - 450)
+                    o_b1 = bot.ledger.get_order(oh_b1)
+                    o_b2 = bot.ledger.get_order(oh_b2)
+                    assert o_b1 is not None and o_b2 is not None
+                    await bot._execute_live_cancels_http(
+                        [
+                            (o_b1, "spot_shield", "批撤1", '{"spot_mid":50011}'),
+                            (o_b2, "dual_ext_shield", "批撤2", '{"spot_mid":50022}'),
+                        ],
+                        [],
+                        now_ms,
+                    )
+                    rb1 = bot.ledger.get_order(oh_b1)
+                    rb2 = bot.ledger.get_order(oh_b2)
+                    assert rb1 is not None and rb2 is not None
+                    self.assertEqual(rb1["ctx_cancel_json"], '{"spot_mid":50011}')
+                    self.assertEqual(rb2["ctx_cancel_json"], '{"spot_mid":50022}')
+                    self.assertEqual(rb1["cancel_ack_type"], "removed")
+                    self.assertEqual(rb2["cancel_ack_type"], "removed")
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+    def test_item1_retry_cancel_preserves_original_shield_source_and_cooldown(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                try:
+                    now_ms = bot.now_ms()
+                    spec = ALL_SPECS["BTC-15M"]
+                    st_ms, en_ms = spec.current_window(now_ms)
+                    slug = spec.slug_of(st_ms)
+                    ws = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug, line=50_000.0)
+                    bot.windows["BTC-15M"] = ws
+                    bot.ledger.upsert_market(slug, "m1", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, now_ms)
+
+                    oh = "0x" + "d9" * 32
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh, salt=701, mode="live", strategy=STRATEGY_ID,
+                        slug=slug, market_id="m1", spec_key="BTC-15M", asset="BTC", tf="15m",
+                        start_ms=st_ms, side="up", price=0.60, shares=2.5, notional_u=1.50,
+                        created_ms=now_ms - 800, expiry_ms=en_ms + 60_000, model_p_at_place=0.63,
+                        edge_at_place_c=3.0, placed_bid=0.60, placed_ask=0.62, ctx_place_json="{}",
+                    )
+                    # Simulate a `spot_shield` cancel that previously failed and is now retrying after 50ms
+                    bot.ledger.update_order(
+                        oh, order_id="oid-retry-sh", status="cancelling",
+                        cancel_sent_ms=now_ms - 50, cancel_source="spot_shield",
+                        cancel_reason="币安急跳快撤", ctx_cancel_json='{"spot_mid":49990}',
+                        now_ms=now_ms - 50,
+                    )
+                    bot._side_shield_cooldown_until_ms.clear()
+
+                    async def _ok_rm(ids: list[str]) -> dict[str, list[str]]:
+                        return {"removed": list(ids), "noop": []}
+
+                    bot.api.remove_orders = _ok_rm  # type: ignore[method-assign]
+                    await bot.step_keys(["BTC-15M"], allow_place=False, wait_submits=True)
+                    after = bot.ledger.get_order(oh)
+                    assert after is not None
+                    self.assertEqual(after["status"], "cancelled_pending_check")
+                    # Original shield source & ctx_cancel_json MUST survive retry, AND 500ms same-side cooldown MUST apply!
+                    self.assertEqual(after["cancel_source"], "spot_shield")
+                    self.assertEqual(after["ctx_cancel_json"], '{"spot_mid":49990}')
+                    self.assertIn("up", bot._active_shield_blocked_sides("BTC-15M", bot.now_ms()))
+                    self.assertNotIn("down", bot._active_shield_blocked_sides("BTC-15M", bot.now_ms()))
                 finally:
                     bot.close()
 

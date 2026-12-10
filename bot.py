@@ -469,7 +469,11 @@ class V5ELiveBot:
                 "ordertransactionfailed",
                 "ordermarketmatchplan",
             ):
-                if ev_l != "ordertransactionfailed" and ohash not in self._match_telemetry:
+                if (
+                    ev_l != "ordertransactionfailed"
+                    and cur_st not in ("filled", "final", "not_found", "rejected")
+                    and ohash not in self._match_telemetry
+                ):
                     # Zero-hot-path-cost in-memory match capture (0 SQLite/network I/O; persisted on reconcile batch)
                     if len(self._match_telemetry) > 512:
                         self._match_telemetry.clear()
@@ -778,24 +782,30 @@ class V5ELiveBot:
 
     @staticmethod
     def _parse_event_ts_ms(ev: dict[str, Any]) -> int | None:
-        for k in ("timestamp", "matchedAt", "executedAt", "createdAt", "ts"):
-            raw = ev.get(k)
-            if raw is None or raw == "":
-                continue
-            if isinstance(raw, (int, float)):
-                v = float(raw)
-                if math.isfinite(v) and v > 0:
-                    return int(v * 1000.0) if v < 1e12 else int(v)
-            elif isinstance(raw, str):
-                s = raw.strip()
-                if s.isdigit():
-                    v_i = int(s)
-                    return v_i * 1000 if v_i < 10**12 else v_i
-                try:
-                    dt_v = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
-                    return int(dt_v.timestamp() * 1000)
-                except Exception:
+        sources: list[dict[str, Any]] = [ev]
+        for sub_k in ("details", "order"):
+            sub = ev.get(sub_k)
+            if isinstance(sub, dict):
+                sources.append(sub)
+        for src_d in sources:
+            for k in ("timestamp", "matchedAt", "executedAt", "createdAt", "ts"):
+                raw = src_d.get(k)
+                if raw is None or raw == "":
                     continue
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                    v = float(raw)
+                    if math.isfinite(v) and v > 0:
+                        return int(v * 1000.0) if v < 1e12 else int(v)
+                elif isinstance(raw, str):
+                    s = raw.strip()
+                    if s.isdigit():
+                        v_i = int(s)
+                        return v_i * 1000 if v_i < 10**12 else v_i
+                    try:
+                        dt_v = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+                        return int(dt_v.timestamp() * 1000)
+                    except Exception:
+                        continue
         return None
 
     def _capture_fill_ctx_json(
@@ -1299,6 +1309,7 @@ class V5ELiveBot:
                     # Keep terminal status untouched while preserving cancel HTTP timing for post-fill forensics.
                     self.ledger.update_order(
                         ohash,
+                        cancel_sent_ms=(None if db_row.get("cancel_sent_ms") else now_ms),
                         cancel_http_sent_ms=t_req,
                         cancel_rtt_ms=rtt,
                         cancel_ack_type=("noop" if was_noop else "removed"),
@@ -1312,7 +1323,9 @@ class V5ELiveBot:
                     )
                     return True
                 self.ledger.update_order(
-                    ohash, status="cancelled_pending_check", cancel_http_sent_ms=t_req,
+                    ohash, status="cancelled_pending_check",
+                    cancel_sent_ms=(None if (db_row and db_row.get("cancel_sent_ms")) else now_ms),
+                    cancel_http_sent_ms=t_req,
                     cancelled_ms=t_done, cancel_rtt_ms=rtt,
                     cancel_ack_type=("noop" if was_noop else "removed"),
                     cancel_source=source, cancel_reason=reason, ctx_cancel_json=ctx_cancel_json,
@@ -1553,17 +1566,17 @@ class V5ELiveBot:
                         done_s = rm_s | np_s
                         t_done = self.now_ms()
                         rtt = max(0, t_done - t_req)
-                        confirmed: list[tuple[dict[str, Any], str, str, bool]] = []
+                        confirmed: list[tuple[dict[str, Any], str, str, str | None, bool]] = []
                         for o, src, rsn, cj in chunk:
                             oid_o = str(o["order_id"])
                             if oid_o in done_s:
-                                confirmed.append((o, src, rsn, oid_o in np_s and oid_o not in rm_s))
+                                confirmed.append((o, src, rsn, cj, oid_o in np_s and oid_o not in rm_s))
                             else:
                                 fallback.append((o, src, rsn, cj))
                         if confirmed:
                             noops_to_check: list[dict[str, Any]] = []
                             with self.ledger.batch():
-                                for o, src, rsn, is_np in confirmed:
+                                for o, src, rsn, cj, is_np in confirmed:
                                     oh_c = str(o["order_hash"]).lower()
                                     self._clear_cancel_retry(oh_c)
                                     self._apply_cancel_cooldown(
@@ -1574,18 +1587,22 @@ class V5ELiveBot:
                                         o["status"] = str(db_r["status"])
                                         self.ledger.update_order(
                                             oh_c,
+                                            cancel_sent_ms=(None if db_r.get("cancel_sent_ms") else now_ms),
                                             cancel_http_sent_ms=t_req,
                                             cancel_rtt_ms=rtt,
                                             cancel_ack_type=("noop" if is_np else "removed"),
                                             cancel_source=(None if db_r.get("cancel_source") else src),
                                             cancel_reason=(None if db_r.get("cancel_reason") else rsn),
+                                            ctx_cancel_json=(None if db_r.get("ctx_cancel_json") else cj),
                                         )
                                         continue
                                     self.ledger.update_order(
                                         oh_c, status="cancelled_pending_check",
+                                        cancel_sent_ms=(None if (db_r and db_r.get("cancel_sent_ms")) else now_ms),
                                         cancel_http_sent_ms=t_req, cancelled_ms=t_done, cancel_rtt_ms=rtt,
                                         cancel_ack_type=("noop" if is_np else "removed"),
                                         cancel_source=src, cancel_reason=rsn,
+                                        ctx_cancel_json=(cj if cj is not None else (db_r.get("ctx_cancel_json") if db_r else None)),
                                         event="cancelled", now_ms=t_done,
                                         reserve_pending_cancel=is_np,
                                     )
@@ -1595,7 +1612,7 @@ class V5ELiveBot:
                                         noops_to_check.append(o)
                             LOG.info("[LIVE 批量撤单确认] %d/%d 单 (%dms)", len(confirmed), len(chunk), rtt)
                             self._refresh_active_keys()
-                            for o, _, _, is_np in confirmed:
+                            for o, _, _, _, is_np in confirmed:
                                 if not is_np:
                                     self._wake_requote(str(o["spec_key"]))
                             if noops_to_check:
@@ -1746,7 +1763,8 @@ class V5ELiveBot:
             self.ledger.update_order(
                 ohash, order_id=oid or None, status=new_status,
                 filled_shares=max(prev_filled, filled_now), avg_fill_price=avg_p,
-                ws_match_recv_ms=ws_match_recv, exchange_match_ms=exch_match_ms,
+                ws_match_recv_ms=(None if (db_row and db_row.get("ws_match_recv_ms")) else ws_match_recv),
+                exchange_match_ms=(None if (db_row and db_row.get("exchange_match_ms")) else exch_match_ms),
                 final_checked_ms=final_checked,
                 event="reconciled" if (new_status != cur_status or delta > 1e-6) else "",
                 now_ms=now_ms,
@@ -1988,7 +2006,9 @@ class V5ELiveBot:
                                     else:
                                         ready_retry = (now_ms - int(o.get("cancel_sent_ms") or 0)) >= self.CANCEL_RETRY_FAST_MS
                                 if ready_retry:
-                                    cancel_batch.append((o, "retry", "撤单失败快速重试" if not inflight_c else "撤单超时重试", None))
+                                    orig_src = str(o.get("cancel_source") or "retry")
+                                    retry_rsn = "撤单失败快速重试" if not inflight_c else "撤单超时重试"
+                                    cancel_batch.append((o, orig_src, retry_rsn, o.get("ctx_cancel_json")))
                             continue
                         # Only drain / stop-loss force-cancels resting orders; `pause` only blocks NEW entries!
                         if self.draining or self.stop_loss_tripped:
@@ -2545,9 +2565,10 @@ class V5ELiveBot:
                         or self._inflight_submits
                         or self._inflight_cancels
                         or self._cancelling_oids
+                        or self._cancelling_hashes
                         or self.ledger.active_orders(self.mode)
                     )
-                    no_cancel_busy = not (self._inflight_cancels or self._cancelling_oids)
+                    no_cancel_busy = not (self._inflight_cancels or self._cancelling_oids or self._cancelling_hashes)
                     # With CANCEL_WORKERS=4: warm all 4 when completely idle; when orders are resting
                     # (and no cancel is in flight), warm at most 2 idle cancel workers so >=2 stay 100% free!
                     cancel_budget = self.api.CANCEL_WORKERS if no_active else (2 if no_cancel_busy else 0)
