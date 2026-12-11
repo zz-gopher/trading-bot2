@@ -373,8 +373,11 @@ class V5ELiveBot:
         self._refresh_active_keys()
         if spec_key in self._active_order_keys:
             # Place-then-cancel probe rejected while the old order is STILL resting on the book:
-            # wall at `rejected_px` prevents re-probing, and old order stays live with 0 queue loss!
+            # wall at `rejected_px` prevents re-probing, old order stays live with 0 queue loss,
+            # and immediate dirty wakeup ensures any expired bid2 grace timer evaluates at 0ms.
             self._reject_wait_book_until_ms.pop(spec_key, None)
+            self.dirty_keys.add(spec_key)
+            self.express_event.set()
             return
         fallback_px = round(float(rejected_px) - 0.01, 4)
         can_instant_fallback = False
@@ -2232,6 +2235,7 @@ class V5ELiveBot:
                             ptc_prep = None
                             if (
                                 self.mode == "live"
+                                and (allow_place or key in force_entries)
                                 and sig.source == "chase_top"
                                 and sig.replace_price is not None
                                 and len(slug_orders) == 1
@@ -2406,8 +2410,12 @@ class V5ELiveBot:
         )
         if intent is None:
             return None
-        # Strictly same-side (zero self-trade risk!) and strictly higher price than superseded order!
-        if intent.side != str(old_order["side"]) or intent.price < float(old_order["price"]) + 0.01 - 1e-6:
+        # Strictly same-side (zero self-trade risk!), strictly higher than old order, and exact match to `sig.replace_price`!
+        if (
+            intent.side != str(old_order["side"])
+            or intent.price < float(old_order["price"]) + 0.01 - 1e-6
+            or (sig.replace_price is not None and abs(intent.price - float(sig.replace_price)) > 1e-4)
+        ):
             return None
         prep = self._prepare_live_order(ws, intent, now_p)
         if prep is None:

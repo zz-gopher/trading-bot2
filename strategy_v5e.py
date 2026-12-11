@@ -588,6 +588,7 @@ def evaluate_v5e_cancel(
         if (
             sb > 0.0
             and sa > sb
+            and left_s >= V5_MIN_LEFT_S_15M
             and not already_ahead_at_bbo
             and target_px > px + 1e-6
             and not wall_blocks
