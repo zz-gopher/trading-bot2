@@ -405,17 +405,17 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             self.assertIsNotNone(it_sp1, n_sp1)
             assert it_sp1 is not None
             self.assertAlmostEqual(it_sp1.price, 0.60)
-            # 1b) 1c spread (60/61c): p_up=0.614 (margin<1.5c -> px_model=59c<Bid1) BLOCKED; p_up=0.616 -> px_model=60c PASSES!
+            # 1b) 1c spread (60/61c): p_up=0.607 (margin<0.8c -> px_model=59c<Bid1) BLOCKED; p_up=0.609 -> px_model=60c PASSES!
             it_sp1_blk, _ = evaluate_v5e_entry(
                 cfg, ctx_sp1, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.614,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.607,
             )
             self.assertIsNone(it_sp1_blk)
             it_sp1_ok, n_sp1_ok = evaluate_v5e_entry(
                 cfg, ctx_sp1, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.616,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.609,
             )
             self.assertIsNotNone(it_sp1_ok, n_sp1_ok)
             assert it_sp1_ok is not None
@@ -441,25 +441,24 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             assert it_i3 is not None
             self.assertAlmostEqual(it_i3.price, 0.64)
             self.assertAlmostEqual(it_i3.edge_c, 1.6, places=4)
-            # 3b) 2c spread (63/65c) with p_up=0.644 (px_model=62c < Bid1=63c) -> BLOCKED when allow_bid2=False!
+            # 3b) 2c spread (63/65c) with p_up=0.637 (px_model=62c < Bid1=63c) -> BLOCKED when allow_bid2=False!
             it_blk, _ = evaluate_v5e_entry(
                 cfg, ctx_btc, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.644,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.637,
             )
             self.assertIsNone(it_blk)
-            # 4) 2c spread at MAX_PRICE boundary (95/97c, mid=96c) with p_up=0.985 (Mod-Mid=+2.5c) -> px_imp=96c > MAX_PRICE=95c!
-            #    Wait: px_model=97c, capped to bid1+1c=96c > MAX_PRICE -> only 95c when wall/paper caps or p_up=0.966 (px_model=95c)!
+            # 4) 2c spread at MAX_PRICE boundary (95/97c, mid=96c): p_up=0.959 -> px_model=95c (Bid1)
             ctx_cap = _make_ctx(now_ms=now_ms, spot_mid=50_050.0, up_bid=0.95, up_ask=0.97)
             it_cap, n_cap = evaluate_v5e_entry(
                 cfg, ctx_cap, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.966,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.959,
             )
             self.assertIsNotNone(it_cap, n_cap)
             assert it_cap is not None
             self.assertAlmostEqual(it_cap.price, 0.95)
-            # 4b) Strict REQUIRE_TOP_IMPROVE=True: paper 1c spread (capped to 60c < 61c) & 95/97c at 95c MUST be blocked!
+            # 4b) Strict REQUIRE_TOP_IMPROVE=True: paper 1c spread (capped to 60c < 61c), ask-wall, & 95/97c at 95c MUST be blocked!
             it_sp1_strict, n_sp1_strict = evaluate_v5e_entry(
                 cfg_strict, ctx_sp1, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
@@ -468,10 +467,18 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             )
             self.assertIsNone(it_sp1_strict)
             self.assertIn("仅抢队首未达", n_sp1_strict)
+            it_wall_strict, n_wall_strict = evaluate_v5e_entry(
+                cfg_strict, ctx_sp1, now_ms,
+                market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.625,
+                post_only_walls={"up": 0.61}, allow_cross_ask_probe=True,
+            )
+            self.assertIsNone(it_wall_strict)
+            self.assertIn("撞卖一墙", n_wall_strict)
             it_cap_strict, _ = evaluate_v5e_entry(
                 cfg_strict, ctx_cap, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.966,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.959,
             )
             self.assertIsNone(it_cap_strict)
 
@@ -3070,18 +3077,18 @@ class TestAuditRegressionGuards(unittest.TestCase):
                 self.assertIsNone(it_h)
                 self.assertIn("模型超盘口中价", n_h)
 
-                # 2) Bid2 pre-position toggle (default False vs True): 61/62c, p_up=0.620 -> px_model=60c (Bid1-1c)
+                # 2) Bid2 pre-position toggle (default False vs True): 61/62c, p_up=0.613 -> px_model=60c (Bid1-1c, margin=0.8c)
                 ctx_b2 = _make_ctx(now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.62, xex_lead_bps=0.2)
                 it_b2_off, _ = evaluate_v5e_entry(
                     cfg_def, ctx_b2, now_ms,
                     market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                    unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.620,
+                    unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.613,
                 )
                 self.assertIsNone(it_b2_off)
                 it_b2_on, n_b2_on = evaluate_v5e_entry(
                     cfg_b2, ctx_b2, now_ms,
                     market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                    unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.620,
+                    unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.613,
                 )
                 self.assertIsNotNone(it_b2_on, n_b2_on)
                 assert it_b2_on is not None
@@ -3090,7 +3097,7 @@ class TestAuditRegressionGuards(unittest.TestCase):
                 it_b3, _ = evaluate_v5e_entry(
                     cfg_b2, ctx_b2, now_ms,
                     market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                    unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.608,
+                    unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.602,
                 )
                 self.assertIsNone(it_b3)
 
@@ -3102,14 +3109,14 @@ class TestAuditRegressionGuards(unittest.TestCase):
                 }
                 # (a) Static 60/61c with neutral spot -> MUST NOT cancel 60c (preserve queue!)
                 self.assertIsNone(evaluate_v5e_cancel(ord_queue_back, ctx_1c, now_ms, 0.630, is_book_event=False))
-                # (b) Book Ask1 opens to 62c (60/62c) & p_up=0.630 (2.0c >= 1.8c hyst) -> fires chase_top!
+                # (b) Book Ask1 opens to 62c (60/62c) & p_up=0.622 (1.2c >= 1.1c hyst) -> fires chase_top!
                 ctx_open = _make_ctx(now_ms=now_ms, spot_mid=50_050.0, up_bid=0.60, up_ask=0.62, xex_lead_bps=0.2)
-                sig_open = evaluate_v5e_cancel(ord_queue_back, ctx_open, now_ms, 0.630, is_book_event=True)
+                sig_open = evaluate_v5e_cancel(ord_queue_back, ctx_open, now_ms, 0.622, is_book_event=True)
                 self.assertIsNotNone(sig_open)
                 assert sig_open is not None
                 self.assertEqual(sig_open.source, "chase_top")
-                # (c) Hysteresis deadband (p_up=0.626 -> 1.6c < 1.8c) -> NO ping-pong cancel!
-                self.assertIsNone(evaluate_v5e_cancel(ord_queue_back, ctx_open, now_ms, 0.626, is_book_event=True))
+                # (c) Hysteresis deadband (p_up=0.619 -> 0.9c < 1.1c) -> NO ping-pong cancel!
+                self.assertIsNone(evaluate_v5e_cancel(ord_queue_back, ctx_open, now_ms, 0.619, is_book_event=True))
                 # (d) Static 60/61c BUT fresh external jump mom3=+2.0bp -> fires chase_top rush!
                 ctx_rush = _make_ctx(now_ms=now_ms, spot_mid=50_050.0, up_bid=0.60, up_ask=0.61, mom_3s_bps=2.0, xex_lead_bps=0.2)
                 sig_rush = evaluate_v5e_cancel(ord_queue_back, ctx_rush, now_ms, 0.630, is_book_event=False)
@@ -4442,7 +4449,7 @@ class TestParallelPlaceCancelAndQueueTop(unittest.TestCase):
 
             it_ab, note_ab = evaluate_v5e_entry(
                 cfg, ctx50, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.618,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.612,
             )
             self.assertIsNone(it_ab)
             self.assertIn("买一抽梯", note_ab)

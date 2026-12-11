@@ -44,10 +44,10 @@ ALLOWED_TFS: frozenset[str] = frozenset({"15m"})
 
 MIN_PRICE = 0.50
 MAX_PRICE = 0.95
-MODEL_LED_MARGIN_C = 1.5        # 模型主导心理价安全垫：px_model = floor(model_p - 1.5¢)
+MODEL_LED_MARGIN_C = 0.8        # 模型主导心理价安全垫：px_model = floor(model_p - 0.8¢)（贴合短周期最优半宽 ~0.7-0.8¢）
 MAX_MODEL_BOOK_DIFF_C = 5.0     # 盘口防呆红线：model_p - book_mid > 5.0¢ 停手（防突发波动 HAR 滞后硬刚市场）
 ALLOW_BID2_PREPOSITION = False  # 可选买二(买一-1¢)提前占坑开关：默认关闭，支持 .env 与控制台热切换
-CHASE_TOP_HYST_C = 0.3          # 主动追新队首滞回缓冲：新价位至少保留 1.5+0.3=1.8¢ 余量，防边界乒乓
+CHASE_TOP_HYST_C = 0.3          # 主动追新队首滞回缓冲：新价位至少保留 0.8+0.3=1.1¢ 余量，防边界乒乓
 CHASE_RUSH_BPS = 1.5            # 外部现货/永续/OKX 顺向急拉 >=1.5bp 时允许不等旧盘口撤旧追新抢跑
 CHASE_MIN_ORDER_AGE_MS = 150    # 新挂单至少存活 150ms 后才触发追新队首，防同帧自撤
 MIN_EDGE_C = MODEL_LED_MARGIN_C
@@ -717,7 +717,7 @@ def evaluate_v5e_entry(
             reject_notes.append(f"{side_lbl} 模型超盘口中价({book_mid_diff_c:+.1f}¢>{MAX_MODEL_BOOK_DIFF_C:.1f}¢)")
             continue
 
-        # 模型主导先出心理最高价：floor(model_p - 1.5¢)
+        # 模型主导先出心理最高价：floor(model_p - 0.8¢)
         px_model = round(math.floor((p_side * 100.0 - MODEL_LED_MARGIN_C) + 1e-9) / 100.0, 4)
         # 防呆①：不当冤大头（最多挂到 bid1 + 1¢，已是绝对队首）
         px = min(px_model, round(sb + IMPROVE_STEP_PX, 4))
@@ -733,7 +733,13 @@ def evaluate_v5e_entry(
             # 严格仅抢新买一(+1¢ 抢队首)：要求最终价必须严格高于当前买一
             min_imp_px = round(sb + IMPROVE_STEP_PX, 4)
             if px < min_imp_px - 1e-6:
-                reject_notes.append(f"{side_lbl} 仅抢队首未达{min_imp_px*100:.0f}¢(目标{px*100:.0f}¢)")
+                if px_model >= min_imp_px - 1e-6 and wall_px is not None and float(wall_px) <= min_imp_px + 1e-6:
+                    reject_notes.append(f"{side_lbl} 仅抢队首撞卖一墙({min_imp_px*100:.0f}¢等待让开)")
+                else:
+                    need_c = max(0.0, (min_imp_px * 100.0 + MODEL_LED_MARGIN_C) - p_side * 100.0)
+                    reject_notes.append(
+                        f"{side_lbl} 仅抢队首未达{min_imp_px*100:.0f}¢(差{need_c:.1f}¢ 目标{px*100:.0f}¢)"
+                    )
                 continue
         else:
             min_book_px = round(sb - 0.01, 4) if allow_bid2 else sb
