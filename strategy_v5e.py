@@ -69,11 +69,15 @@ V5_MIN_LEFT_S_15M = 120.0
 V5_MAX_SIGMA_HAR = 1.50
 V5_MAX_IV_RATIO = 1.60  # 无打折 deribit_iv / sigma_har 熔断线：放行正常亚洲盘(1.2~1.45)，严拦大事件暴涨
 V5_MAX_L1_PULL = 0.25
+V5_MAX_L1_PULL_IMPROVE = 0.65   # 仅 +1¢ 抢新买一队首入场时放宽老买一抽梯上限(65%)，普通跟挂维持 25%
 
 TTL_MS = 15_000
 CANCEL_END_LEFT_S = 12.0
 CANCEL_BOOK_L1_PULL = 0.70      # 同价位真巨鲸大墙抽梯 >=70% 立刻快撤（避免35%误杀正常零售吃单）
 CANCEL_BOOK_L1_MIN_PEAK = 50.0  # 巨鲸陪跑峰深度底线（并 >= 3x 自身份额），防浅盘口小单误触发
+CANCEL_BOOK_IMPROVE_THIN_SHARES = 30.0  # +1¢ 抢队首单 book_shield 判真抽干残余深度上限: max(30, 5*自身股数)
+CANCEL_BOOK_IMPROVE_SPOT_BPS = -0.20    # +1¢ 抢队首单 book_shield 同步现货转弱确认阈值
+CANCEL_BOOK_IMPROVE_EXT_BPS = -0.40     # +1¢ 抢队首单 book_shield 同步永续/跨所转弱确认阈值
 CANCEL_XEX_BPS = -1.2
 ENTRY_PERP_BPS = -1.0           # 入场永续逆向拦截线（与撤单 -1.5bp 拉开 0.5bp 滞回死区）
 CANCEL_PERP_BPS = -1.5
@@ -88,6 +92,7 @@ CANCEL_SPOT_DROP_BPS = -1.2     # 挂单后现货回撤 >=1.2bp 立刻急撤，�
 CANCEL_DP_C = -1.2
 CANCEL_EDGE_C = 0.0             # 公允价跌破挂单价(买贵了)即撤，匹配贴公允价做市门槛
 CANCEL_DRIFT_PX = 0.02
+CANCEL_BID2_GRACE_MS = 350      # 被别人顶成买二(sb==px+1¢)的闪现观察窗：350ms内消失保原队首，满350ms撤买二防毒单
 
 ENTRY_THROTTLE_MS = 0           # 零人为发单延迟（320 RPS 高频配额，事件驱动立即抢队首）
 POST_CANCEL_BLIND_LOCK_MS = 2_000  # 仅用于 noop 未知成交撤单的兜底盲锁（即时对账确认后立刻解锁）
@@ -228,6 +233,7 @@ class CancelSignal:
     source: str
     reason: str
     shock: bool
+    replace_price: float | None = None
 
 
 @dataclass(frozen=True)
@@ -308,7 +314,13 @@ def compute_v5e_p_spot_up(ctx: MarketContext, now_ms: int) -> float | None:
     )
 
 
-def check_v5e_physics_shield(ctx: MarketContext, side_sign: int, left_s: float) -> ShieldStatus:
+def check_v5e_physics_shield(
+    ctx: MarketContext,
+    side_sign: int,
+    left_s: float,
+    *,
+    max_l1_pull: float = V5_MAX_L1_PULL,
+) -> ShieldStatus:
     """Fail-Closed V5-E adaptive physical shield (100% identical to `shadow_lab.py` lines 552-592)."""
     tf_l = (ctx.tf or "").lower()
     left_ok = math.isfinite(left_s) and tf_l in ALLOWED_TFS and left_s >= V5_MIN_LEFT_S_15M
@@ -321,7 +333,7 @@ def check_v5e_physics_shield(ctx: MarketContext, side_sign: int, left_s: float) 
     )
     iv_ok = iv_ratio is not None and math.isfinite(iv_ratio) and (0.0 < iv_ratio <= V5_MAX_IV_RATIO)
     l1_pull = ctx.l1_state.pull_ratio_strict(ctx.book, side_sign)
-    l1_ok = l1_pull is not None and math.isfinite(l1_pull) and (0.0 <= l1_pull <= V5_MAX_L1_PULL)
+    l1_ok = l1_pull is not None and math.isfinite(l1_pull) and (0.0 <= l1_pull <= max_l1_pull)
 
     if not left_ok:
         reason = f"尾盘禁开(left={left_s:.0f}s<{V5_MIN_LEFT_S_15M:.0f}s)" if tf_l in ALLOWED_TFS else f"非15m禁用({ctx.tf})"
@@ -330,7 +342,7 @@ def check_v5e_physics_shield(ctx: MarketContext, side_sign: int, left_s: float) 
     elif not iv_ok:
         reason = "Deribit IV缺失(Fail-Closed)" if iv_ratio is None else f"IV偏高({iv_ratio:.2f}>{V5_MAX_IV_RATIO:.2f})"
     elif not l1_ok:
-        reason = "L1深度缺失(Fail-Closed)" if l1_pull is None else f"买一抽梯({l1_pull*100:.0f}%>25%)"
+        reason = "L1深度缺失(Fail-Closed)" if l1_pull is None else f"买一抽梯({l1_pull*100:.0f}%>{max_l1_pull*100:.0f}%)"
     else:
         reason = "OK"
 
@@ -417,6 +429,7 @@ def evaluate_v5e_cancel(
     is_book_event: bool,
     post_only_wall_px: float | None = None,
     allow_cross_ask_probe: bool = True,
+    bid2_since_ms: int | None = None,
 ) -> CancelSignal | None:
     """Exact V5-E millisecond defensive cancel shields (line-for-line match to `shadow_lab.py` lines 800-849)."""
     side_str = str(order["side"])
@@ -480,20 +493,34 @@ def evaluate_v5e_cancel(
     if spot_at_place is not None and math.isfinite(ctx.spot_mid) and ctx.spot_mid > 0.0:
         spot_drop_bps = ((ctx.spot_mid - spot_at_place) / spot_at_place) * 10_000.0 * s
 
-    # 1) Companion whale L1 rug-pull shield (only when book is at/below our price & peak >= max(20, 3x own shares))
+    # 1) Companion whale L1 rug-pull shield (only when book is at/below our price & peak >= max(50, 3x own shares))
+    placed_bid_f = float(order.get("placed_bid") or 0.0)
+    order_sh = float(order.get("shares") or 0.0)
+    is_improve_order = (placed_bid_f > 0.0) and (px > placed_bid_f + 1e-4)
     if ctx.book is not None:
-        sb_now, _, _, _ = side_book(ctx.book, s)
+        sb_now, _, _, l1d_now = side_book(ctx.book, s)
         if sb_now > 0.0 and sb_now <= px + 1e-4:
-            order_sh = float(order.get("shares") or 0.0)
             min_peak = max(CANCEL_BOOK_L1_MIN_PEAK, 3.0 * order_sh)
             l1_pk = ctx.l1_state.peak_depth(s)
             l1_pull_now = ctx.l1_state.pull_ratio_strict(ctx.book, s)
             if l1_pk >= min_peak and l1_pull_now is not None and l1_pull_now >= CANCEL_BOOK_L1_PULL:
-                return CancelSignal(
-                    "book_shield",
-                    f"盘口买一抽梯快撤(pull={l1_pull_now*100:.0f}%>={CANCEL_BOOK_L1_PULL*100:.0f}% peak={l1_pk:.0f})",
-                    True,
-                )
+                trigger_book_shield = True
+                if is_improve_order:
+                    # +1c queue-top orders sit ahead of the old L1 whale; ignore calm-spot whale repositioning
+                    # unless our level was swept below, residual depth is nearly empty, or external feeds weaken!
+                    thin_l1 = l1d_now <= max(CANCEL_BOOK_IMPROVE_THIN_SHARES, 5.0 * order_sh)
+                    ext_adverse = (
+                        (spot_drop_bps is not None and spot_drop_bps <= CANCEL_BOOK_IMPROVE_SPOT_BPS)
+                        or (perp_s <= CANCEL_BOOK_IMPROVE_EXT_BPS)
+                        or (xex_s is not None and xex_s <= CANCEL_BOOK_IMPROVE_EXT_BPS)
+                    )
+                    trigger_book_shield = (sb_now < px - 1e-4) or thin_l1 or ext_adverse
+                if trigger_book_shield:
+                    return CancelSignal(
+                        "book_shield",
+                        f"盘口买一抽梯快撤(pull={l1_pull_now*100:.0f}%>={CANCEL_BOOK_L1_PULL*100:.0f}% peak={l1_pk:.0f})",
+                        True,
+                    )
 
     if xex_s is not None and xex_s <= CANCEL_XEX_BPS:
         return CancelSignal("xex_shield", f"OKX/Bybit逆向急跳({xex_s:+.2f}bp)", True)
@@ -540,41 +567,38 @@ def evaluate_v5e_cancel(
         if sb >= px + CANCEL_DRIFT_PX - 1e-6:
             return CancelSignal("drift", f"买单落后买一({px*100:.0f}¢<=买一{sb*100:.0f}¢-2¢)", False)
 
-    # Model-led active chase-top: step up +1c to grab fresh queue #1 when model rises & book opens
-    # (or external spot/perp/xex jumps), while strictly preventing self-outbidding when ALREADY queue #1 at BBO!
+    # Model-led active chase-top: leapfrog ONLY to true fresh queue #1 (`sb + 1c`) when model rises & book opens
+    # (or external spot/perp/xex jumps >=1.5bp), NEVER cancelling #1 to join a thick `sb` tail & NEVER self-outbidding!
     if (
         ctx.book is not None
         and p_side is not None
         and (now_ms - created_ms) >= CHASE_MIN_ORDER_AGE_MS
     ):
         sb, sa, sm, l1d = side_book(ctx.book, s)
-        next_px = round(px + IMPROVE_STEP_PX, 4)
-        placed_bid_f = float(order.get("placed_bid") or 0.0)
-        order_sh = float(order.get("shares") or 0.0)
+        target_px = round(sb + IMPROVE_STEP_PX, 4) if sb > 0.0 else 0.0
         already_ahead_at_bbo = (
             abs(sb - px) < 1e-4
             and (
-                (placed_bid_f > 0.0 and px > placed_bid_f + 1e-4)
+                is_improve_order
                 or (l1d <= order_sh + max(5.0, 2.0 * order_sh))
             )
         )
-        wall_blocks = (post_only_wall_px is not None) and (next_px >= post_only_wall_px - 1e-6)
+        wall_blocks = (post_only_wall_px is not None) and (target_px >= post_only_wall_px - 1e-6)
         book_mid_diff_c = (p_side - sm) * 100.0
         if (
             sb > 0.0
             and sa > sb
             and not already_ahead_at_bbo
+            and target_px > px + 1e-6
             and not wall_blocks
-            and next_px <= MAX_PRICE + 1e-9
-            and next_px <= sb + IMPROVE_STEP_PX + 1e-6
+            and target_px <= MAX_PRICE + 1e-9
             and book_mid_diff_c <= MAX_MODEL_BOOK_DIFF_C + 1e-9
-            and (p_side - next_px) * 100.0 >= (MODEL_LED_MARGIN_C + CHASE_TOP_HYST_C - 1e-9)
+            and (p_side - target_px) * 100.0 >= (MODEL_LED_MARGIN_C + CHASE_TOP_HYST_C - 1e-9)
         ):
-            book_opened = sa >= next_px + 0.01 - 1e-6
-            behind_bbo = sb >= next_px - 1e-6
+            book_opened = sa >= target_px + 0.01 - 1e-6
             rush_impulse = (
                 allow_cross_ask_probe
-                and next_px <= sa + 1e-6
+                and target_px <= sa + 1e-6
                 and perp_s >= 0.0
                 and (mom3_s is None or mom3_s >= 0.0)
                 and (
@@ -583,13 +607,26 @@ def evaluate_v5e_cancel(
                     or (xex_s is not None and xex_s >= CHASE_RUSH_BPS)
                 )
             )
-            if book_opened or behind_bbo or rush_impulse:
-                why = "卖一让开" if book_opened else ("落后买一1¢" if behind_bbo else "外部急拉抢跑")
+            if book_opened or rush_impulse:
+                why = "卖一让开" if book_opened else "外部急拉抢跑"
+                lbl = "模型跨跳新队首" if sb > px + 1e-4 else "模型追新队首"
                 return CancelSignal(
                     "chase_top",
-                    f"模型追新队首({why}:{px*100:.0f}¢→{next_px*100:.0f}¢ | p={p_side*100:.1f}%)",
+                    f"{lbl}({why}:{px*100:.0f}¢→{target_px*100:.0f}¢ | p={p_side*100:.1f}%)",
                     False,
+                    replace_price=target_px,
                 )
+
+    # Bid2 flash grace window (350ms): survive brief <350ms competitor flickers without losing our #1 queue spot,
+    # then cancel cleanly once the new bid1 persists >=350ms (and we cannot leapfrog to sb+1c) so we never camp at bid2!
+    if ctx.book is not None and bid2_since_ms is not None and (now_ms - bid2_since_ms) >= CANCEL_BID2_GRACE_MS:
+        sb_b2, _, _, _ = side_book(ctx.book, s)
+        if sb_b2 >= px + 0.01 - 1e-6:
+            return CancelSignal(
+                "drift",
+                f"买二滞留超时({now_ms - bid2_since_ms}ms>={CANCEL_BID2_GRACE_MS}ms:{px*100:.0f}¢<买一{sb_b2*100:.0f}¢)",
+                False,
+            )
 
     return None
 
@@ -736,7 +773,8 @@ def evaluate_v5e_entry(
         if mom3_s is not None and mom3_s <= CANCEL_MOM3_BPS:
             reject_notes.append(f"{'UP' if s>0 else 'DN'} 币安3s逆向({mom3_s:+.2f}bp)")
             continue
-        sh = check_v5e_physics_shield(ctx, s, left_s)
+        max_pull_thr = V5_MAX_L1_PULL_IMPROVE if (px > sb + 1e-4) else V5_MAX_L1_PULL
+        sh = check_v5e_physics_shield(ctx, s, left_s, max_l1_pull=max_pull_thr)
         if not sh.passed:
             reject_notes.append(f"{'UP' if s>0 else 'DN'} {sh.reason}")
             continue

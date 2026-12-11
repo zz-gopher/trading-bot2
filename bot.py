@@ -143,6 +143,7 @@ class V5ELiveBot:
     CANCEL_RETRY_BACKOFF_MS = 150
     CANCEL_RETRY_FAST_MAX_FAILS = 3
     POST_ONLY_WALL_TTL_MS = 1_000
+    REPLACE_CONFIRM_FALLBACK_MS = 150
     UNKNOWN_404_MIN_CHECKS = 6
     UNKNOWN_404_SPAN_MS = 15_000
     UNKNOWN_404_MIN_AGE_MS = 20_000
@@ -237,6 +238,10 @@ class V5ELiveBot:
         self._cancel_fail_counts: dict[str, int] = {}
         self._cancel_retry_after_ms: dict[str, int] = {}
         self._post_only_wall: dict[tuple[str, str], tuple[float, int]] = {}
+        self._bid2_since_ms: dict[str, int] = {}
+        self._replace_old_by_new: dict[str, tuple[dict[str, Any], str, str, str | None]] = {}
+        self._replacing_old_hashes: set[str] = set()
+        self._replace_fallback_timers: dict[str, asyncio.TimerHandle] = {}
         self._ws_reconcile_hashes: set[str] = set()
         self._order_404_state: dict[str, tuple[int, int]] = {}
         self._late_check_stage: dict[str, int] = {}
@@ -272,6 +277,12 @@ class V5ELiveBot:
         return int(time.time() * 1000)
 
     def close(self) -> None:
+        for h in list(self._replace_fallback_timers.values()):
+            with contextlib.suppress(Exception):
+                h.cancel()
+        self._replace_fallback_timers.clear()
+        self._replace_old_by_new.clear()
+        self._replacing_old_hashes.clear()
         if self.console is not None:
             self.console.stop()
             self.console = None
@@ -360,6 +371,11 @@ class V5ELiveBot:
         """Record Ask wall at `rejected_px` and immediately step down 1 tick (0ms) if a valid fallback exists."""
         self._record_post_only_wall(spec_key, side_str, rejected_px, now_ms)
         self._refresh_active_keys()
+        if spec_key in self._active_order_keys:
+            # Place-then-cancel probe rejected while the old order is STILL resting on the book:
+            # wall at `rejected_px` prevents re-probing, and old order stays live with 0 queue loss!
+            self._reject_wait_book_until_ms.pop(spec_key, None)
+            return
         fallback_px = round(float(rejected_px) - 0.01, 4)
         can_instant_fallback = False
         ws = self.windows.get(spec_key)
@@ -374,6 +390,94 @@ class V5ELiveBot:
             self._wake_requote(spec_key)
         else:
             self._apply_cancel_cooldown(spec_key, now_ms, now_ms, source="post_only_reject", side=side_str)
+
+    def _clear_replace_link(self, new_hash: str) -> tuple[dict[str, Any], str, str, str | None] | None:
+        """Atomically detach a place-then-cancel link and cancel its fallback timer."""
+        nh = new_hash.lower()
+        timer = self._replace_fallback_timers.pop(nh, None)
+        if timer is not None:
+            with contextlib.suppress(Exception):
+                timer.cancel()
+        rep = self._replace_old_by_new.pop(nh, None)
+        if rep is not None:
+            self._replacing_old_hashes.discard(str(rep[0]["order_hash"]).lower())
+        return rep
+
+    def _fire_deferred_replace_cancel(
+        self,
+        old_order: dict[str, Any],
+        source: str,
+        reason: str,
+        cjson: str | None,
+        now_ms: int,
+    ) -> None:
+        """Express-First cancel of the superseded old order once the new place-then-cancel order is accepted."""
+        oh_old = str(old_order["order_hash"]).lower()
+        self._replacing_old_hashes.discard(oh_old)
+        with_oid, rec_fast, db_updates = self._claim_live_cancels_memory(
+            [(old_order, source, reason, cjson)], now_ms
+        )
+        if not with_oid and not rec_fast:
+            if db_updates:
+                self._persist_claimed_live_cancels(db_updates, now_ms)
+            self._refresh_active_keys()
+            return
+
+        async def _run_deferred_cancel() -> None:
+            ctask = asyncio.create_task(
+                self._execute_live_cancels_http(with_oid, rec_fast, now_ms),
+                name="v5e-replace-cancel",
+            )
+            self._inflight_cancels.add(ctask)
+            ctask.add_done_callback(self._inflight_cancels.discard)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            if db_updates:
+                self._persist_claimed_live_cancels(db_updates, now_ms)
+            await ctask
+
+        try:
+            wrap = asyncio.create_task(_run_deferred_cancel(), name="v5e-replace-cancel-wrap")
+            self._inflight_cancels.add(wrap)
+            wrap.add_done_callback(self._inflight_cancels.discard)
+        except RuntimeError:
+            if db_updates:
+                self._persist_claimed_live_cancels(db_updates, now_ms)
+
+    def _schedule_replace_fallback_cancel(self, new_hash: str) -> None:
+        """Wait briefly (<=150ms) for Wallet WS `orderAccepted` vs async `rejectedPostOnly`, else cancel old order."""
+        nh = new_hash.lower()
+        if nh not in self._replace_old_by_new:
+            return
+        ws_ready = bool(self.predict_ws.connected and self.predict_ws.wallet_jwt)
+        if not ws_ready:
+            rep = self._clear_replace_link(nh)
+            if rep is not None:
+                self._fire_deferred_replace_cancel(rep[0], rep[1], rep[2], rep[3], self.now_ms())
+            return
+        if nh in self._replace_fallback_timers:
+            return
+
+        def _on_fallback() -> None:
+            self._replace_fallback_timers.pop(nh, None)
+            rep = self._clear_replace_link(nh)
+            if rep is None:
+                return
+            st_term = self.ledger.terminal_status_fast(nh)
+            if st_term is not None:
+                return
+            cur_new = self.ledger.get_order(nh)
+            if cur_new is not None and str(cur_new.get("status") or "") in TERMINAL_ORDER_STATUSES:
+                return
+            self._fire_deferred_replace_cancel(rep[0], rep[1], rep[2], rep[3], self.now_ms())
+
+        try:
+            loop = asyncio.get_running_loop()
+            self._replace_fallback_timers[nh] = loop.call_later(
+                self.REPLACE_CONFIRM_FALLBACK_MS / 1000.0, _on_fallback
+            )
+        except RuntimeError:
+            _on_fallback()
 
     def _schedule_ws_reconcile(self, order_row: dict[str, Any], now_ms: int) -> None:
         ohash = str(order_row.get("order_hash") or "").lower()
@@ -430,6 +534,8 @@ class V5ELiveBot:
                     return
                 self._cancel_on_submit.pop(ohash, None)
                 self._clear_cancel_retry(ohash)
+                self._bid2_since_ms.pop(ohash, None)
+                rep_rej = self._clear_replace_link(ohash)
                 src = "post_only_reject" if is_post_only_rej else "order_not_accepted"
                 err_txt = f"WS拒单:{reason or ev_type}"
                 self.ledger.update_order(
@@ -444,8 +550,12 @@ class V5ELiveBot:
                     now_ms=now_ms,
                 )
                 LOG.info(
-                    "[LIVE WS 毫秒拒单] %s %s @ %.0f¢ (%s) -> 立即退一格重挂",
-                    spec_key, side_str.upper(), px * 100, reason or ev_type,
+                    "[LIVE WS 毫秒拒单] %s %s @ %.0f¢ (%s) -> %s",
+                    spec_key,
+                    side_str.upper(),
+                    px * 100,
+                    reason or ev_type,
+                    "保留原挂单排位(0损耗)" if rep_rej is not None else "立即退一格重挂",
                 )
                 if is_post_only_rej and px > 0.0:
                     self._handle_post_only_reject(spec_key, side_str, px, now_ms)
@@ -455,6 +565,9 @@ class V5ELiveBot:
                 return
 
             if ev_l == "orderaccepted":
+                rep_ok = self._clear_replace_link(ohash)
+                if rep_ok is not None:
+                    self._fire_deferred_replace_cancel(rep_ok[0], rep_ok[1], rep_ok[2], rep_ok[3], now_ms)
                 if cur_st == "unknown" and oid:
                     self.ledger.update_order(
                         ohash, order_id=oid, status="open", active_ms=now_ms, event="open", now_ms=now_ms
@@ -470,6 +583,10 @@ class V5ELiveBot:
                 "ordertransactionfailed",
                 "ordermarketmatchplan",
             ):
+                if ev_l != "ordertransactionfailed":
+                    rep_m = self._clear_replace_link(ohash)
+                    if rep_m is not None:
+                        self._fire_deferred_replace_cancel(rep_m[0], rep_m[1], rep_m[2], rep_m[3], now_ms)
                 if (
                     ev_l != "ordertransactionfailed"
                     and cur_st not in ("filled", "final", "not_found", "rejected")
@@ -978,10 +1095,12 @@ class V5ELiveBot:
             if cur_st in TERMINAL_ORDER_STATUSES:
                 # Wallet WS already finalized this order (e.g. async rejectedPostOnly arrived ahead of HTTP 201)!
                 self._cancel_on_submit.pop(oh_low, None)
+                self._clear_replace_link(oh_low)
                 return
             if was_hash_cancelled or cur_st == "cancelled_pending_check":
                 # Shot 1 (POST /orders/remove-by-hash) already killed this order before POST /orders returned 201!
                 self._cancel_on_submit.pop(oh_low, None)
+                self._clear_replace_link(oh_low)
                 LOG.info(
                     "[LIVE 挂单(在途已哈希抢撤)] #%s %s 买%s %.4f份 @ %.0f¢ ($%.2f | %dms)",
                     oid, ws.spec.key, intent.side.upper(), meta["shares"], meta["price"] * 100,
@@ -1004,6 +1123,7 @@ class V5ELiveBot:
             if armed is None and cur_st == "cancelling":
                 armed = ("inflight", "在途已标记撤单")
             if armed is not None and cur_st in ("prepared", "cancelling", "open", "unknown"):
+                self._clear_replace_link(oh_low)
                 src, rsn = armed
                 ord_snap = {
                     "order_hash": oh_low,
@@ -1018,8 +1138,13 @@ class V5ELiveBot:
                 }
                 self.ledger.update_order(oh_low, inflight_cancel=1, cancel_source=src, cancel_reason=f"{rsn}(在途即撤)")
                 await self._cancel_single_live_oid(ord_snap, src, f"{rsn}(在途即撤)", t_done)
+            elif oh_low in self._replace_old_by_new:
+                # Place-then-cancel: new order got HTTP 201! Wait <=150ms for Wallet WS `orderAccepted` vs
+                # async `rejectedPostOnly` (or cancel old immediately when Wallet WS is disconnected).
+                self._schedule_replace_fallback_cancel(oh_low)
         except OrderNotSent as err:
             self._cancel_on_submit.pop(oh_low, None)
+            self._clear_replace_link(oh_low)
             db_row = self.ledger.get_order(oh_low)
             if db_row is not None and (db_row.get("order_id") or str(db_row["status"]) not in ("prepared", "cancelling")):
                 return
@@ -1034,6 +1159,7 @@ class V5ELiveBot:
             LOG.info("[LIVE 发单前拦截/未发] %s %s @ %.0f¢: %s", ws.spec.key, intent.side.upper(), meta["price"] * 100, err)
         except OrderRejected as err:
             armed = self._cancel_on_submit.pop(oh_low, None)
+            self._clear_replace_link(oh_low)
             db_row = self.ledger.get_order(oh_low)
             if db_row is not None and (db_row.get("order_id") or str(db_row["status"]) not in ("prepared", "cancelling")):
                 if armed and db_row.get("order_id") and str(db_row["status"]) in ("open", "cancelling", "unknown"):
@@ -1052,6 +1178,7 @@ class V5ELiveBot:
             LOG.info("[LIVE 挂单被拒] %s %s @ %.0f¢: %s", ws.spec.key, intent.side.upper(), meta["price"] * 100, err)
         except Exception as err:
             armed = self._cancel_on_submit.pop(oh_low, None)
+            rep_err = self._clear_replace_link(oh_low)
             was_hash_cancelled = oh_low in self._hash_cancelled_hashes
             db_row = self.ledger.get_order(oh_low)
             if was_hash_cancelled or (
@@ -1068,6 +1195,10 @@ class V5ELiveBot:
             # huice 1.150.0 rule: HTTP 409 / network timeout MUST stay `unknown` & hold risk cap until reconciled!
             self.ledger.update_order(oh_low, status="unknown", error=str(err), event="unknown", now_ms=t_err)
             LOG.warning("[LIVE 挂单状态未知/保留风控占用] %s hash=%s: %s", ws.spec.key, oh_low[:12], err)
+            if rep_err is not None:
+                self._fire_deferred_replace_cancel(
+                    rep_err[0], rep_err[1], f"{rep_err[2]}(新单超时防双挂撤旧)", rep_err[3], t_err
+                )
             if armed is not None and db_row is not None:
                 ok_h = await self._cancel_single_live_hash(
                     db_row, armed[0], f"{armed[1]}(超时哈希撤)", self.now_ms(), is_inflight=False
@@ -1495,6 +1626,9 @@ class V5ELiveBot:
                 if db_r is not None and str(db_r.get("status") or "") in TERMINAL_ORDER_STATUSES:
                     o["status"] = str(db_r["status"])
                     continue
+            self._bid2_since_ms.pop(oh_c, None)
+            self._clear_replace_link(oh_c)
+            self._replacing_old_hashes.discard(oh_c)
             self._apply_cancel_cooldown(str(o["spec_key"]), now_ms, source=src, side=str(o.get("side") or ""))
             if oid_c:
                 if oid_c in self._cancelling_oids:
@@ -1562,127 +1696,137 @@ class V5ELiveBot:
         reconcile_fast: list[tuple[dict[str, Any], str, str, str | None]],
         now_ms: int,
     ) -> None:
-        """Network-only cancel execution running OUTSIDE decision_lock so multi-coin urgent cancels never block each other!"""
+        """Network-only cancel execution running OUTSIDE decision_lock with true parallel oid + hash dispatch!"""
         claimed_oids = [str(o.get("order_id") or "") for o, _, _, _ in with_oid if o.get("order_id")]
         claimed_hashes = [str(o["order_hash"]).lower() for o, _, _, _ in reconcile_fast]
-        try:
+
+        async def _exec_with_oid() -> None:
             if len(with_oid) == 1:
                 o0, s0, r0, cj0 = with_oid[0]
                 await self._cancel_single_live_oid(o0, s0, r0, now_ms, ctx_cancel_json=cj0, held=True)
-            elif len(with_oid) > 1:
-                fallback: list[tuple[dict[str, Any], str, str, str | None]] = []
-                for start in range(0, len(with_oid), self.CANCEL_BATCH_SIZE):
-                    chunk = with_oid[start:start + self.CANCEL_BATCH_SIZE]
-                    oids = [str(o["order_id"]) for o, _, _, _ in chunk]
-                    t_req = self.now_ms()
-                    try:
-                        ans = await self.api.remove_orders(oids)
-                        rm_s, np_s = set(ans["removed"]), set(ans["noop"])
-                        done_s = rm_s | np_s
-                        t_done = self.now_ms()
-                        rtt = max(0, t_done - t_req)
-                        confirmed: list[tuple[dict[str, Any], str, str, str | None, bool]] = []
-                        for o, src, rsn, cj in chunk:
-                            oid_o = str(o["order_id"])
-                            if oid_o in done_s:
-                                confirmed.append((o, src, rsn, cj, oid_o in np_s and oid_o not in rm_s))
-                            else:
-                                fallback.append((o, src, rsn, cj))
-                        if confirmed:
-                            noops_to_check: list[dict[str, Any]] = []
-                            with self.ledger.batch():
-                                for o, src, rsn, cj, is_np in confirmed:
-                                    oh_c = str(o["order_hash"]).lower()
-                                    self._clear_cancel_retry(oh_c)
-                                    self._apply_cancel_cooldown(
-                                        str(o["spec_key"]), t_req, t_done, source=src, was_noop=is_np, side=str(o.get("side") or "")
-                                    )
-                                    db_r = self.ledger.get_order(oh_c)
-                                    if db_r is not None and str(db_r.get("status") or "") in TERMINAL_ORDER_STATUSES:
-                                        o["status"] = str(db_r["status"])
-                                        self.ledger.update_order(
-                                            oh_c,
-                                            cancel_sent_ms=(None if db_r.get("cancel_sent_ms") else now_ms),
-                                            cancel_http_sent_ms=t_req,
-                                            cancel_rtt_ms=rtt,
-                                            cancel_ack_type=("noop" if is_np else "removed"),
-                                            cancel_source=(None if db_r.get("cancel_source") else src),
-                                            cancel_reason=(None if db_r.get("cancel_reason") else rsn),
-                                            ctx_cancel_json=(None if db_r.get("ctx_cancel_json") else cj),
-                                        )
-                                        continue
-                                    self.ledger.update_order(
-                                        oh_c, status="cancelled_pending_check",
-                                        cancel_sent_ms=(None if (db_r and db_r.get("cancel_sent_ms")) else now_ms),
-                                        cancel_http_sent_ms=t_req, cancelled_ms=t_done, cancel_rtt_ms=rtt,
-                                        cancel_ack_type=("noop" if is_np else "removed"),
-                                        cancel_source=src, cancel_reason=rsn,
-                                        ctx_cancel_json=(cj if cj is not None else (db_r.get("ctx_cancel_json") if db_r else None)),
-                                        event="cancelled", now_ms=t_done,
-                                        reserve_pending_cancel=is_np,
-                                    )
-                                    o["status"] = "cancelled_pending_check"
-                                    o["cancelled_ms"] = t_done
-                                    if is_np:
-                                        noops_to_check.append(o)
-                            LOG.info("[LIVE 批量撤单确认] %d/%d 单 (%dms)", len(confirmed), len(chunk), rtt)
-                            self._refresh_active_keys()
-                            for o, _, _, _, is_np in confirmed:
-                                if not is_np:
-                                    self._wake_requote(str(o["spec_key"]))
-                            if noops_to_check:
-                                await asyncio.gather(
-                                    *(self._reconcile_post_cancel(o, t_done, was_noop=True) for o in noops_to_check),
-                                    return_exceptions=True,
+                return
+            fallback: list[tuple[dict[str, Any], str, str, str | None]] = []
+            for start in range(0, len(with_oid), self.CANCEL_BATCH_SIZE):
+                chunk = with_oid[start:start + self.CANCEL_BATCH_SIZE]
+                oids = [str(o["order_id"]) for o, _, _, _ in chunk]
+                t_req = self.now_ms()
+                try:
+                    ans = await self.api.remove_orders(oids)
+                    rm_s, np_s = set(ans["removed"]), set(ans["noop"])
+                    done_s = rm_s | np_s
+                    t_done = self.now_ms()
+                    rtt = max(0, t_done - t_req)
+                    confirmed: list[tuple[dict[str, Any], str, str, str | None, bool]] = []
+                    for o, src, rsn, cj in chunk:
+                        oid_o = str(o["order_id"])
+                        if oid_o in done_s:
+                            confirmed.append((o, src, rsn, cj, oid_o in np_s and oid_o not in rm_s))
+                        else:
+                            fallback.append((o, src, rsn, cj))
+                    if confirmed:
+                        noops_to_check: list[dict[str, Any]] = []
+                        with self.ledger.batch():
+                            for o, src, rsn, cj, is_np in confirmed:
+                                oh_c = str(o["order_hash"]).lower()
+                                self._clear_cancel_retry(oh_c)
+                                self._apply_cancel_cooldown(
+                                    str(o["spec_key"]), t_req, t_done, source=src, was_noop=is_np, side=str(o.get("side") or "")
                                 )
-                    except Exception as err:
-                        LOG.warning("[LIVE 批量撤单异常，降级并发逐笔] %d 单: %s", len(chunk), err)
-                        fallback.extend(chunk)
-                if fallback:
-                    await asyncio.gather(
-                        *(
-                            self._cancel_single_live_oid(o, s, r, now_ms, ctx_cancel_json=cj, held=True)
-                            for o, s, r, cj in fallback
-                        ),
-                        return_exceptions=True,
-                    )
+                                db_r = self.ledger.get_order(oh_c)
+                                if db_r is not None and str(db_r.get("status") or "") in TERMINAL_ORDER_STATUSES:
+                                    o["status"] = str(db_r["status"])
+                                    self.ledger.update_order(
+                                        oh_c,
+                                        cancel_sent_ms=(None if db_r.get("cancel_sent_ms") else now_ms),
+                                        cancel_http_sent_ms=t_req,
+                                        cancel_rtt_ms=rtt,
+                                        cancel_ack_type=("noop" if is_np else "removed"),
+                                        cancel_source=(None if db_r.get("cancel_source") else src),
+                                        cancel_reason=(None if db_r.get("cancel_reason") else rsn),
+                                        ctx_cancel_json=(None if db_r.get("ctx_cancel_json") else cj),
+                                    )
+                                    continue
+                                self.ledger.update_order(
+                                    oh_c, status="cancelled_pending_check",
+                                    cancel_sent_ms=(None if (db_r and db_r.get("cancel_sent_ms")) else now_ms),
+                                    cancel_http_sent_ms=t_req, cancelled_ms=t_done, cancel_rtt_ms=rtt,
+                                    cancel_ack_type=("noop" if is_np else "removed"),
+                                    cancel_source=src, cancel_reason=rsn,
+                                    ctx_cancel_json=(cj if cj is not None else (db_r.get("ctx_cancel_json") if db_r else None)),
+                                    event="cancelled", now_ms=t_done,
+                                    reserve_pending_cancel=is_np,
+                                )
+                                o["status"] = "cancelled_pending_check"
+                                o["cancelled_ms"] = t_done
+                                if is_np:
+                                    noops_to_check.append(o)
+                        LOG.info("[LIVE 批量撤单确认] %d/%d 单 (%dms)", len(confirmed), len(chunk), rtt)
+                        self._refresh_active_keys()
+                        for o, _, _, _, is_np in confirmed:
+                            if not is_np:
+                                self._wake_requote(str(o["spec_key"]))
+                        if noops_to_check:
+                            await asyncio.gather(
+                                *(self._reconcile_post_cancel(o, t_done, was_noop=True) for o in noops_to_check),
+                                return_exceptions=True,
+                            )
+                except Exception as err:
+                    LOG.warning("[LIVE 批量撤单异常，降级并发逐笔] %d 单: %s", len(chunk), err)
+                    fallback.extend(chunk)
+            if fallback:
+                await asyncio.gather(
+                    *(
+                        self._cancel_single_live_oid(o, s, r, now_ms, ctx_cancel_json=cj, held=True)
+                        for o, s, r, cj in fallback
+                    ),
+                    return_exceptions=True,
+                )
 
-            if reconcile_fast:
-                async def _rec_no_oid(ord_row: dict[str, Any], src: str, rsn: str, cjson: str | None) -> None:
-                    oh = str(ord_row["order_hash"]).lower()
-                    st_pre = self.ledger.non_active_status_fast(oh)
-                    if st_pre in (TERMINAL_ORDER_STATUSES | {"cancelled_pending_check"}):
-                        return
-                    is_infl = oh in self._inflight_submit_hashes
-                    ok_h = await self._cancel_single_live_hash(
-                        ord_row, src, rsn, now_ms, ctx_cancel_json=cjson, is_inflight=is_infl, held=True
+        async def _exec_reconcile_fast() -> None:
+            async def _rec_no_oid(ord_row: dict[str, Any], src: str, rsn: str, cjson: str | None) -> None:
+                oh = str(ord_row["order_hash"]).lower()
+                st_pre = self.ledger.non_active_status_fast(oh)
+                if st_pre in (TERMINAL_ORDER_STATUSES | {"cancelled_pending_check"}):
+                    return
+                is_infl = oh in self._inflight_submit_hashes
+                ok_h = await self._cancel_single_live_hash(
+                    ord_row, src, rsn, now_ms, ctx_cancel_json=cjson, is_inflight=is_infl, held=True
+                )
+                if ok_h or is_infl:
+                    # Shot 1 either confirmed `removed` (1-RTT kill!) OR was in-flight and missed early (e.g. HTTP 400):
+                    # keep `_cancel_on_submit[oh]` ARMED so Shot 2 (`remove_orders([oid])`) finishes on submit return!
+                    return
+                try:
+                    row = await self.api.get_order_by_hash(
+                        oh,
+                        priority=True,
+                        timeout=self.URGENT_RECONCILE_TIMEOUT_S,
+                        connect_timeout=self.URGENT_RECONCILE_CONNECT_S,
                     )
-                    if ok_h or is_infl:
-                        # Shot 1 either confirmed `removed` (1-RTT kill!) OR was in-flight and missed early (e.g. HTTP 400):
-                        # keep `_cancel_on_submit[oh]` ARMED so Shot 2 (`remove_orders([oid])`) finishes on submit return!
-                        return
-                    try:
-                        row = await self.api.get_order_by_hash(
-                            oh,
-                            priority=True,
-                            timeout=self.URGENT_RECONCILE_TIMEOUT_S,
-                            connect_timeout=self.URGENT_RECONCILE_CONNECT_S,
-                        )
-                    except Exception:
-                        self._schedule_cancel_retry(oh, str(ord_row["spec_key"]))
-                        return
-                    if row is not None:
-                        self._apply_live_order_row(ord_row, row, now_ms)
-                        db_row = self.ledger.get_order(oh)
-                        if db_row and db_row.get("order_id") and str(db_row["status"]) in ("open", "cancelling", "unknown"):
-                            await self._cancel_single_live_oid(db_row, src, f"{rsn}(核对即撤)", self.now_ms(), ctx_cancel_json=cjson)
-                    elif now_ms > int(ord_row["expiry_ms"]) + 120_000:
-                        self.ledger.update_order(oh, status="not_found", final_checked_ms=now_ms, event="not_found", now_ms=now_ms)
+                except Exception:
+                    self._schedule_cancel_retry(oh, str(ord_row["spec_key"]))
+                    return
+                if row is not None:
+                    self._apply_live_order_row(ord_row, row, now_ms)
+                    db_row = self.ledger.get_order(oh)
+                    if db_row and db_row.get("order_id") and str(db_row["status"]) in ("open", "cancelling", "unknown"):
+                        await self._cancel_single_live_oid(db_row, src, f"{rsn}(核对即撤)", self.now_ms(), ctx_cancel_json=cjson)
+                elif now_ms > int(ord_row["expiry_ms"]) + 120_000:
+                    self.ledger.update_order(oh, status="not_found", final_checked_ms=now_ms, event="not_found", now_ms=now_ms)
 
-                if len(reconcile_fast) == 1:
-                    await _rec_no_oid(*reconcile_fast[0])
-                else:
-                    await asyncio.gather(*(_rec_no_oid(*it) for it in reconcile_fast), return_exceptions=True)
+            if len(reconcile_fast) == 1:
+                await _rec_no_oid(*reconcile_fast[0])
+            else:
+                await asyncio.gather(*(_rec_no_oid(*it) for it in reconcile_fast), return_exceptions=True)
+
+        try:
+            if with_oid and reconcile_fast:
+                # True parallel cancel dispatch: oid-based remove AND hash-based inflight kill fly simultaneously!
+                await asyncio.gather(_exec_with_oid(), _exec_reconcile_fast(), return_exceptions=True)
+            elif with_oid:
+                await _exec_with_oid()
+            elif reconcile_fast:
+                await _exec_reconcile_fast()
         finally:
             for oid_c in claimed_oids:
                 self._cancelling_oids.discard(oid_c)
@@ -1790,6 +1934,8 @@ class V5ELiveBot:
             if new_status in TERMINAL_ORDER_STATUSES:
                 self._clear_cancel_retry(ohash)
                 self._match_telemetry.pop(ohash, None)
+                self._bid2_since_ms.pop(ohash, None)
+                self._replacing_old_hashes.discard(ohash)
 
     async def _reconcile_live_order(
         self, order: dict[str, Any], now_ms: int, *, open_list_complete: bool = False
@@ -1941,6 +2087,7 @@ class V5ELiveBot:
         book_dirty = book_dirty_keys or set()
         force_entries = force_entry_keys or set()
         live_prepared: list[tuple[str, dict[str, Any], dict[str, float], EntryIntent, WindowState, int]] = []
+        ptc_prepared: list[tuple[str, dict[str, Any], dict[str, float], EntryIntent, WindowState, int]] = []
         live_cancels_oid: list[tuple[dict[str, Any], str, str, str | None]] = []
         live_cancels_rec: list[tuple[dict[str, Any], str, str, str | None]] = []
         live_cancel_db_updates: list[tuple[str, str, str, str | None, int]] = []
@@ -1961,6 +2108,11 @@ class V5ELiveBot:
             else:
                 active_slugs = {ws.slug for ws in self.windows.values()}
                 active_all = self.ledger.active_orders(self.mode)
+                active_hashes = {str(o["order_hash"]).lower() for o in active_all}
+                if self._bid2_since_ms:
+                    for stale_h in list(self._bid2_since_ms):
+                        if stale_h not in active_hashes:
+                            self._bid2_since_ms.pop(stale_h, None)
                 by_slug: dict[str, list[dict[str, Any]]] = {}
                 for o in active_all:
                     by_slug.setdefault(str(o["slug"]), []).append(o)
@@ -2050,6 +2202,15 @@ class V5ELiveBot:
                                 cancel_batch.append((o, "stale_feed", "行情/盘口断流保护撤单", None))
                             continue
                         walls_c = self._active_post_only_walls(key, now_ms) if self.mode == "live" else {}
+                        oh_low = str(o["order_hash"]).lower()
+                        s_sign = 1 if str(o["side"]) == "up" else -1
+                        b2_since: int | None = None
+                        if ctx.book is not None:
+                            sb_cur, _, _, _ = side_book(ctx.book, s_sign)
+                            if sb_cur >= float(o["price"]) + 0.01 - 1e-6:
+                                b2_since = self._bid2_since_ms.setdefault(oh_low, now_ms)
+                            else:
+                                self._bid2_since_ms.pop(oh_low, None)
                         sig: CancelSignal | None = evaluate_v5e_cancel(
                             o,
                             ctx,
@@ -2058,11 +2219,30 @@ class V5ELiveBot:
                             is_book_event=(key in book_dirty),
                             post_only_wall_px=walls_c.get(str(o["side"])),
                             allow_cross_ask_probe=(self.mode == "live"),
+                            bid2_since_ms=b2_since,
                         )
                         if sig is not None:
-                            s_sign = 1 if str(o["side"]) == "up" else -1
+                            # While a place-then-cancel replacement is already in-flight/confirming for this order,
+                            # suppress duplicate chase_top / bid2 grace cancels, while ALL shock shields & hard cancels still fire at 0ms!
+                            if oh_low in self._replacing_old_hashes and not sig.shock and (
+                                sig.source == "chase_top" or "买二滞留超时" in sig.reason
+                            ):
+                                continue
                             cjson = build_feature_snapshot_json(ctx, now_ms, p_up, s_sign, float(o["price"]))
-                            cancel_batch.append((o, sig.source, sig.reason, cjson))
+                            ptc_prep = None
+                            if (
+                                self.mode == "live"
+                                and sig.source == "chase_top"
+                                and sig.replace_price is not None
+                                and len(slug_orders) == 1
+                            ):
+                                ptc_prep = self._try_prepare_place_then_cancel_locked(
+                                    ws, o, sig, ctx, p_up, now_ms, cum_pnl, cjson
+                                )
+                            if ptc_prep is not None:
+                                ptc_prepared.append(ptc_prep)
+                            else:
+                                cancel_batch.append((o, sig.source, sig.reason, cjson))
 
                 # Phase 2: Express-First live cancel claim (ZERO SQLite commit & ZERO Phase-3 signing before HTTP flies!)
                 if cancel_batch:
@@ -2122,7 +2302,7 @@ class V5ELiveBot:
             # to `_cancel_pool` BEFORE SQLite commit and deferred Phase 3 run!
             await asyncio.sleep(0)
             await asyncio.sleep(0)
-            if len(live_cancels_rec) > 1:
+            if (live_cancels_oid and live_cancels_rec) or len(live_cancels_rec) > 1:
                 await asyncio.sleep(0)
             if live_cancel_db_updates:
                 self._persist_claimed_live_cancels(live_cancel_db_updates, cancel_now_ms)
@@ -2145,6 +2325,9 @@ class V5ELiveBot:
                     )
                 self._refresh_active_keys()
 
+        if ptc_prepared:
+            live_prepared = ptc_prepared + live_prepared
+
         if live_prepared:
             staged_hashes = [p[0].lower() for p in live_prepared]
             task = asyncio.create_task(self._submit_live_batch(live_prepared), name="v5e-live-submit")
@@ -2157,6 +2340,85 @@ class V5ELiveBot:
             self.ledger.flush_pending_order_inserts(staged_hashes)
             if wait_submits:
                 await task
+
+    def _try_prepare_place_then_cancel_locked(
+        self,
+        ws: WindowState,
+        old_order: dict[str, Any],
+        sig: CancelSignal,
+        ctx: MarketContext,
+        p_up: float | None,
+        now_p: int,
+        cum_pnl: float,
+        cjson: str | None,
+    ) -> tuple[str, dict[str, Any], dict[str, float], EntryIntent, WindowState, int] | None:
+        """Zero-cancel-wait place-then-cancel for chase_top leapfrog (strictly bounded by Risk Cage & same-side!)."""
+        if (
+            self.mode != "live"
+            or self.wallet is None
+            or ws.meta is None
+            or self.windows.get(ws.spec.key) is not ws
+            or self.paused
+            or self.draining
+            or self.stop_loss_tripped
+            or self.api.cooldown_left(is_cancel=False) > 0.0
+        ):
+            return None
+        if str(old_order.get("status") or "") != "open" or not old_order.get("order_id"):
+            return None
+        old_hash = str(old_order["order_hash"]).lower()
+        if old_hash in self._replacing_old_hashes:
+            return None
+        st_u = (ws.meta.status or "").strip().upper()
+        tr_u = (ws.meta.trading_status or "").strip().upper()
+        if (
+            st_u in CLOSED_MARKET_STATUSES
+            or tr_u in NON_OPEN_TRADING_STATUSES
+            or ws.meta.resolved_outcome is not None
+        ):
+            return None
+        key = ws.spec.key
+        if now_p < self._cooldown_until_ms.get(key, 0):
+            return None
+        lim = self.cfg.limit_for(ws.spec.asset)
+        m_fills = self.ledger.market_fill_count(ws.slug, "live")
+        # Require >= 2 remaining fill slots so even a rare worst-case overlap fill NEVER breaches `max_fills`!
+        if (m_fills + 1) >= lim.max_fills:
+            return None
+        walls_e = self._active_post_only_walls(key, now_p)
+        blocked_sides_e = self._active_shield_blocked_sides(key, now_p)
+        # Note: `old_order` is STILL open in ledger, so `market_risk_usd` / `slot_risk_usd` / `unsettled_risk_usd`
+        # ALREADY include `old_order`'s notional -> `evaluate_v5e_entry` enforces Risk Cage on BOTH orders combined!
+        intent, _ = evaluate_v5e_entry(
+            self.cfg,
+            ctx,
+            now_p,
+            market_fill_count=m_fills,
+            market_risk_usd=self.ledger.market_risk_usd(ws.slug, "live", now_ms=now_p),
+            slot_risk_usd=self.ledger.slot_risk_usd(ws.start_ms, "live", now_ms=now_p),
+            unsettled_risk_usd=self.ledger.unsettled_risk_usd("live", now_ms=now_p),
+            cum_realized_pnl=cum_pnl,
+            p_up=p_up,
+            post_only_walls=walls_e,
+            allow_cross_ask_probe=True,
+            blocked_sides=blocked_sides_e,
+            place_extra={"prev_cancel_src": "chase_top_ptc", "replace_of": old_hash[:12]},
+        )
+        if intent is None:
+            return None
+        # Strictly same-side (zero self-trade risk!) and strictly higher price than superseded order!
+        if intent.side != str(old_order["side"]) or intent.price < float(old_order["price"]) + 0.01 - 1e-6:
+            return None
+        prep = self._prepare_live_order(ws, intent, now_p)
+        if prep is None:
+            return None
+        new_hash = prep[0].lower()
+        self._replace_old_by_new[new_hash] = (dict(old_order), sig.source, sig.reason, cjson)
+        self._replacing_old_hashes.add(old_hash)
+        self._inflight_submit_hashes.add(new_hash)
+        self._last_entry_ms[key] = now_p
+        self._last_entry_spot_mid[ctx.symbol] = ctx.spot_mid
+        return prep
 
     def _prepare_phase3_entries_locked(
         self,
@@ -2596,15 +2858,18 @@ class V5ELiveBot:
                         or self.ledger.active_orders(self.mode)
                     )
                     no_cancel_busy = not (self._inflight_cancels or self._cancelling_oids or self._cancelling_hashes)
-                    # With CANCEL_WORKERS=4: warm all 4 when completely idle; when orders are resting
-                    # (and no cancel is in flight), warm at most 2 idle cancel workers so >=2 stay 100% free!
+                    no_place_busy = not self._inflight_submits
+                    # With CANCEL_WORKERS=6 and WRITE_WORKERS=6: warm all 6 when completely idle; while trading
+                    # (and lane not busy), warm at most 2 idle workers so >=4 in BOTH pools stay 100% free!
                     cancel_budget = self.api.CANCEL_WORKERS if no_active else (2 if no_cancel_busy else 0)
+                    write_budget = self.api.WRITE_WORKERS if no_active else (2 if no_place_busy else 0)
                     with contextlib.suppress(Exception):
                         await self.api.warm_hot_pools(
                             probe_path,
                             min_idle_s=min_idle,
                             include_cancel=cancel_budget > 0,
                             cancel_budget=cancel_budget,
+                            write_budget=write_budget,
                         )
 
         # 3) Quiet-tail manual SQLite WAL PASSIVE checkpoint (moves EBS fsync completely off hot trading period)

@@ -2089,8 +2089,9 @@ class TestAuditRegressionGuards(unittest.TestCase):
 
         async def _run() -> None:
             api = PredictApi("https://api.predict.fun/v1", api_key="k")
-            self.assertEqual(api.CANCEL_WORKERS, 4)
-            self.assertEqual(api.WRITE_WORKERS, 3)
+            self.assertEqual(api.CANCEL_WORKERS, 6)
+            self.assertEqual(api.WRITE_WORKERS, 6)
+            self.assertEqual(api.READ_PARALLEL, 8)
             self.assertEqual(api.WARM_IDLE_S, 15.0)
 
             calls: list[tuple[str, Any]] = []
@@ -2115,19 +2116,19 @@ class TestAuditRegressionGuards(unittest.TestCase):
 
             pc._http_sync = _fake_http
             try:
-                # 0) include_cancel=False warms ONLY _write_pool (3 workers) and leaves _cancel_pool untouched!
+                # 0) include_cancel=False warms ONLY _write_pool (6 workers) and leaves _cancel_pool untouched!
                 w0 = await api.warm_hot_pools("/markets/123", include_cancel=False)
                 self.assertEqual(w0, api.WRITE_WORKERS)
-                self.assertEqual(len(calls), 3)
+                self.assertEqual(len(calls), 6)
 
-                # 1) include_cancel=True warms remaining 4 cold _cancel_pool workers (3 write workers already warm!)
+                # 1) include_cancel=True warms remaining 6 cold _cancel_pool workers (6 write workers already warm!)
                 w1 = await api.warm_hot_pools("/markets/123", include_cancel=True)
                 self.assertEqual(w1, api.CANCEL_WORKERS)
                 n_after_first = len(calls)
-                self.assertEqual(n_after_first, 7)
+                self.assertEqual(n_after_first, 12)
                 self.assertTrue(all(u.endswith("/markets/123") and ct == 0.5 for u, ct in calls))
 
-                # 2) Immediately warm again -> all 7 workers are already <15s warm -> 0 extra HTTP!
+                # 2) Immediately warm again -> all 12 workers are already <15s warm -> 0 extra HTTP!
                 w2 = await api.warm_hot_pools("/markets/123")
                 self.assertEqual(w2, 0)
                 self.assertEqual(len(calls), n_after_first)
@@ -2138,7 +2139,7 @@ class TestAuditRegressionGuards(unittest.TestCase):
                 self.assertEqual(w3, 0)
                 self.assertEqual(len(calls), n_after_first)
 
-                # 4) Bot-level guard: idle warms all 4; active order leaves >=2 free (budget=2); inflight cancel=0!
+                # 4) Bot-level guard: idle warms all 6+6; active order leaves >=4 free in BOTH pools (budget=2); busy=0!
                 with tempfile.TemporaryDirectory() as td:
                     cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
                     bot = V5ELiveBot(cfg)
@@ -2156,7 +2157,7 @@ class TestAuditRegressionGuards(unittest.TestCase):
                             start_price=60_000.0, resolved_outcome=None, fetched_ms=t0,
                         )
                         bot.windows["BTC-15M"] = WindowState(spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug, meta=meta)
-                        warm_seen: list[tuple[str, float | None, bool, int | None]] = []
+                        warm_seen: list[tuple[str, float | None, bool, int | None, int | None]] = []
 
                         async def _spy_warm(
                             probe_path: str,
@@ -2164,29 +2165,39 @@ class TestAuditRegressionGuards(unittest.TestCase):
                             min_idle_s: float | None = None,
                             include_cancel: bool = True,
                             cancel_budget: int | None = None,
+                            write_budget: int | None = None,
                         ) -> int:
-                            warm_seen.append((probe_path, min_idle_s, include_cancel, cancel_budget))
+                            warm_seen.append((probe_path, min_idle_s, include_cancel, cancel_budget, write_budget))
                             return 0
 
                         bot.api.warm_hot_pools = _spy_warm  # type: ignore[method-assign]
-                        # (a) Pre-open quiet (elapsed=3s < 4.5s), 0 active orders -> min_idle=10.0, budget=4
+                        # (a) Pre-open quiet (elapsed=3s < 4.5s), 0 active orders -> min_idle=10.0, cancel=6, write=6
                         bot.now_ms = lambda: st_ms + 3_000  # type: ignore[method-assign]
                         bot._last_pool_warm_mono = 0.0
                         await bot._maintain_live_infra()
-                        self.assertEqual(warm_seen[-1], ("/markets/m-btc", 10.0, True, 4))
+                        self.assertEqual(warm_seen[-1], ("/markets/m-btc", 10.0, True, 6, 6))
 
-                        # (b) Trading active (elapsed=6s >= 4.5s) + resting order -> min_idle=15.0, budget=2 (2 free!)
+                        # (b) Trading active (elapsed=6s >= 4.5s) + resting order -> cancel=2 (>=4 free!), write=2 (>=4 free!)
                         bot.now_ms = lambda: st_ms + 6_000  # type: ignore[method-assign]
                         bot._active_order_keys.add("BTC-15M")
                         bot._last_pool_warm_mono = 0.0
                         await bot._maintain_live_infra()
-                        self.assertEqual(warm_seen[-1], ("/markets/m-btc", bot.api.WARM_IDLE_S, True, 2))
+                        self.assertEqual(warm_seen[-1], ("/markets/m-btc", bot.api.WARM_IDLE_S, True, 2, 2))
 
-                        # (c) Cancel actively in flight -> include_cancel=False, budget=0!
+                        # (c) Cancel actively in flight -> include_cancel=False, cancel_budget=0; write still 2!
                         bot._cancelling_oids.add("oid-busy")
                         bot._last_pool_warm_mono = 0.0
                         await bot._maintain_live_infra()
-                        self.assertEqual(warm_seen[-1], ("/markets/m-btc", bot.api.WARM_IDLE_S, False, 0))
+                        self.assertEqual(warm_seen[-1], ("/markets/m-btc", bot.api.WARM_IDLE_S, False, 0, 2))
+
+                        # (d) Submit actively in flight -> write_budget=0!
+                        dummy_task = asyncio.create_task(asyncio.sleep(0))
+                        bot._inflight_submits.add(dummy_task)
+                        bot._last_pool_warm_mono = 0.0
+                        await bot._maintain_live_infra()
+                        self.assertEqual(warm_seen[-1], ("/markets/m-btc", bot.api.WARM_IDLE_S, False, 0, 0))
+                        bot._inflight_submits.discard(dummy_task)
+                        await dummy_task
                     finally:
                         bot.close()
             finally:
@@ -4353,6 +4364,423 @@ class TestHotPathExpressOrder(unittest.TestCase):
         tuples = [n for n in ast.walk(fn) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Tuple)]
         self.assertTrue(tuples)
         self.assertEqual(len(tuples[-1].value.elts), 6)
+
+
+class TestParallelPlaceCancelAndQueueTop(unittest.TestCase):
+    def test_strict_three_lane_pool_isolation(self) -> None:
+        """POST /orders -> _write_pool ONLY; priority GET reconcile -> _read_pool ONLY; cancel -> _cancel_pool ONLY."""
+        import threading
+        import time
+        import predict_client as pc
+        from predict_client import PredictApi
+
+        async def _run() -> None:
+            api = PredictApi("https://api.predict.fun/v1", api_key="k")
+            api.jwt = "jwt-ok"
+            api.jwt_exp = int(time.time()) + 3600
+            seen_threads: dict[str, list[str]] = {"place": [], "reconcile": [], "cancel": []}
+            place_barrier = threading.Barrier(2, timeout=2.0)
+            orig_http = pc._http_sync
+
+            def _fake_http(url: str, payload: Any, *_args: Any, **_kw: Any) -> str:
+                tname = threading.current_thread().name
+                if url.endswith("/orders") and payload is not None:
+                    seen_threads["place"].append(tname)
+                    # Proves 2 concurrent POST /orders truly execute in parallel on separate _write_pool threads!
+                    place_barrier.wait()
+                    return '{"success":true,"data":{"orderId":"oid-p","hash":"0x1"}}'
+                if "/orders/remove" in url:
+                    seen_threads["cancel"].append(tname)
+                    return '{"success":true,"data":{"removed":["oid-1"],"noop":[]}}'
+                if "/orders/0x" in url:
+                    seen_threads["reconcile"].append(tname)
+                    return '{"success":true,"data":{"id":"oid-1","status":"OPEN"}}'
+                return '{"success":true,"data":{}}'
+
+            pc._http_sync = _fake_http
+            try:
+                await asyncio.gather(
+                    api.create_order({"data": {"x": 1}}),
+                    api.create_order({"data": {"x": 2}}),
+                    api.get_order_by_hash("0x" + "a" * 64, priority=True, timeout=0.5),
+                    api.remove_orders(["oid-1"]),
+                    api.remove_orders_by_hash(["0x" + "b" * 64]),
+                )
+            finally:
+                pc._http_sync = orig_http
+                api.close()
+
+            self.assertEqual(len(seen_threads["place"]), 2)
+            self.assertTrue(all(n.startswith("v5e-write") for n in seen_threads["place"]), seen_threads)
+            self.assertEqual(len(seen_threads["reconcile"]), 1)
+            self.assertTrue(seen_threads["reconcile"][0].startswith("v5e-read"), seen_threads)
+            self.assertEqual(len(seen_threads["cancel"]), 2)
+            self.assertTrue(all(n.startswith("v5e-cancel") for n in seen_threads["cancel"]), seen_threads)
+
+        asyncio.run(_run())
+
+    def test_plus1c_pull_relaxation_and_book_shield_separation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+            now_ms = 1_700_000_300_000
+
+            # 1) Entry L1 pull relaxation: at 50% pull (>25%, <=65%):
+            #    - +1c queue-top entry (p_up=0.630 -> 61c > bid 60c) PASSES!
+            #    - at_bid entry (p_up=0.618 -> 60c == bid 60c) STILL BLOCKED (>25%)!
+            st50 = L1PullState()
+            st50.update(OrderBook("m1", ((0.60, 200.0),), ((0.62, 100.0),), now_ms - 300, "ws"), now_ms - 300)
+            ctx50 = _make_ctx(now_ms=now_ms, up_bid=0.60, up_ask=0.62, up_bid_sz=100.0, l1_state=st50, xex_lead_bps=0.2)
+            st50.update(ctx50.book, now_ms)  # type: ignore[arg-type]
+
+            it_p1, note_p1 = evaluate_v5e_entry(
+                cfg, ctx50, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.630,
+            )
+            self.assertIsNotNone(it_p1, note_p1)
+            assert it_p1 is not None
+            self.assertAlmostEqual(it_p1.price, 0.61)
+
+            it_ab, note_ab = evaluate_v5e_entry(
+                cfg, ctx50, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.618,
+            )
+            self.assertIsNone(it_ab)
+            self.assertIn("买一抽梯", note_ab)
+
+            # At 70% pull (>65%), even +1c entry is blocked!
+            st70 = L1PullState()
+            st70.update(OrderBook("m1", ((0.60, 200.0),), ((0.62, 60.0),), now_ms - 300, "ws"), now_ms - 300)
+            ctx70 = _make_ctx(now_ms=now_ms, up_bid=0.60, up_ask=0.62, up_bid_sz=60.0, up_ask_sz=60.0, l1_state=st70, xex_lead_bps=0.2)
+            st70.update(ctx70.book, now_ms)  # type: ignore[arg-type]
+            it_p1_hi, note_p1_hi = evaluate_v5e_entry(
+                cfg, ctx70, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.630,
+            )
+            self.assertIsNone(it_p1_hi)
+            self.assertIn("65%", note_p1_hi)
+
+            # 2) Resting book_shield separation: 75% pull (peak=600 -> 150 shares left), calm spot:
+            st_rest = L1PullState()
+            st_rest.update(OrderBook("m1", ((0.61, 600.0),), ((0.62, 100.0),), now_ms - 300, "ws"), now_ms - 300)
+            ctx_calm = _make_ctx(
+                now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.62, up_bid_sz=150.0,
+                l1_state=st_rest, xex_lead_bps=0.1, perp_lead_bps=0.1, mom_3s_bps=0.0,
+            )
+            st_rest.update(ctx_calm.book, now_ms)  # type: ignore[arg-type]
+            place_ctx = json.dumps({"p_spot": 0.63, "spot_mid": 50_050.0, "perp_lead": 0.1, "xex": 0.1})
+
+            ord_atbid = {
+                "slug": ctx_calm.slug, "side": "up", "price": 0.61, "placed_bid": 0.61, "shares": 2.5,
+                "created_ms": now_ms - 1_000, "model_p_at_place": 0.63, "ctx_place_json": place_ctx,
+            }
+            ord_p1 = {**ord_atbid, "placed_bid": 0.60}
+
+            # at_bid STILL triggers book_shield immediately!
+            sig_ab = evaluate_v5e_cancel(ord_atbid, ctx_calm, now_ms, 0.63, is_book_event=True)
+            self.assertIsNotNone(sig_ab)
+            assert sig_ab is not None
+            self.assertEqual(sig_ab.source, "book_shield")
+
+            # +1c queue-top with calm spot & 150 shares remaining MUST NOT false-kill!
+            self.assertIsNone(evaluate_v5e_cancel(ord_p1, ctx_calm, now_ms, 0.63, is_book_event=True))
+
+            # +1c queue-top when residual depth truly drained (20 <= max(30, 5*2.5)) -> FIRES book_shield!
+            ctx_thin = _make_ctx(
+                now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.62, up_bid_sz=20.0,
+                l1_state=st_rest, xex_lead_bps=0.1, perp_lead_bps=0.1, mom_3s_bps=0.0,
+            )
+            st_rest.update(ctx_thin.book, now_ms)  # type: ignore[arg-type]
+            sig_thin = evaluate_v5e_cancel(ord_p1, ctx_thin, now_ms, 0.63, is_book_event=True)
+            self.assertIsNotNone(sig_thin)
+            assert sig_thin is not None
+            self.assertEqual(sig_thin.source, "book_shield")
+
+            # +1c queue-top when external spot weakens (-0.3bp <= -0.2bp) even with 150 shares -> FIRES book_shield!
+            st_ext = L1PullState()
+            st_ext.update(OrderBook("m1", ((0.61, 600.0),), ((0.62, 100.0),), now_ms - 300, "ws"), now_ms - 300)
+            ctx_ext = _make_ctx(
+                now_ms=now_ms, spot_mid=50_048.5, up_bid=0.61, up_ask=0.62, up_bid_sz=150.0,
+                l1_state=st_ext, xex_lead_bps=0.1, perp_lead_bps=0.1, mom_3s_bps=0.0,
+            )
+            st_ext.update(ctx_ext.book, now_ms)  # type: ignore[arg-type]
+            sig_ext = evaluate_v5e_cancel(ord_p1, ctx_ext, now_ms, 0.63, is_book_event=True)
+            self.assertIsNotNone(sig_ext)
+            assert sig_ext is not None
+            self.assertEqual(sig_ext.source, "book_shield")
+
+    def test_bid2_350ms_flash_grace_and_leapfrog_only_to_sb_plus_1c(self) -> None:
+        now_ms = 1_700_000_300_000
+        ord_p1 = {
+            "slug": "btc-updown-15m-1700000100", "side": "up", "price": 0.60, "placed_bid": 0.59, "shares": 2.5,
+            "created_ms": now_ms - 1_000, "model_p_at_place": 0.62,
+            "ctx_place_json": json.dumps({"p_spot": 0.62, "spot_mid": 50_050.0, "perp_lead": 0.1, "xex": 0.1}),
+        }
+        # Competitor outbids to 61c (book 61/62c, thick 400 shares), model only supports 61c (p=0.630 -> 62c edge 1.0c < 1.8c):
+        ctx_b2 = _make_ctx(
+            now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.62, up_bid_sz=400.0,
+            xex_lead_bps=0.1, perp_lead_bps=0.1, mom_3s_bps=0.0,
+        )
+        # 1) At +100ms (< 350ms grace): MUST NOT chase into 61c thick tail AND MUST NOT cancel yet (protects against flashes)!
+        self.assertIsNone(
+            evaluate_v5e_cancel(ord_p1, ctx_b2, now_ms, 0.630, is_book_event=True, bid2_since_ms=now_ms - 100)
+        )
+        # 2) At +350ms (>= 350ms grace): new bid1 persisted -> cancels bid2 cleanly via drift!
+        sig_b2 = evaluate_v5e_cancel(ord_p1, ctx_b2, now_ms, 0.630, is_book_event=False, bid2_since_ms=now_ms - 350)
+        self.assertIsNotNone(sig_b2)
+        assert sig_b2 is not None
+        self.assertEqual(sig_b2.source, "drift")
+        self.assertIn("买二滞留超时", sig_b2.reason)
+
+        # 3) Even at +50ms (< 350ms), if model supports sb+1c (62c, p=0.642 -> 2.2c >= 1.8c) & rush_impulse >=1.5bp:
+        #    IMMEDIATELY leapfrogs straight to 62c (replace_price=0.62, NOT 61c)!
+        ctx_leap = _make_ctx(
+            now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.62, up_bid_sz=400.0,
+            xex_lead_bps=1.8, perp_lead_bps=1.8, mom_3s_bps=0.5,
+        )
+        sig_leap = evaluate_v5e_cancel(ord_p1, ctx_leap, now_ms, 0.642, is_book_event=False, bid2_since_ms=now_ms - 50)
+        self.assertIsNotNone(sig_leap)
+        assert sig_leap is not None
+        self.assertEqual(sig_leap.source, "chase_top")
+        self.assertAlmostEqual(sig_leap.replace_price or 0.0, 0.62)
+
+        # 4) Even at +50ms (< 350ms), spot_shield still fires at 0ms!
+        ctx_dump = _make_ctx(
+            now_ms=now_ms, spot_mid=50_040.0, up_bid=0.61, up_ask=0.62, up_bid_sz=400.0,
+            xex_lead_bps=0.0, perp_lead_bps=0.0, mom_3s_bps=-2.5,
+        )
+        sig_dump = evaluate_v5e_cancel(ord_p1, ctx_dump, now_ms, 0.630, is_book_event=False, bid2_since_ms=now_ms - 50)
+        self.assertIsNotNone(sig_dump)
+        assert sig_dump is not None
+        self.assertEqual(sig_dump.source, "spot_shield")
+
+    def test_place_then_cancel_accept_reject_fallback_risk_and_parallel_shield_cancel(self) -> None:
+        from feeds import SpotTick
+        from pricing_v5e import MultiScaleVol
+
+        class _StubWallet:
+            maker = "0x" + "1" * 40
+            signer = "0x" + "1" * 40
+            chain_id = 56
+            predict_account = ""
+
+            def __init__(self) -> None:
+                self._n = 0
+
+            def sign_order(self, _order: dict[str, Any], _neg: bool, _yb: bool) -> tuple[str, str]:
+                self._n += 1
+                return f"0x{self._n:064x}", "0x" + "a" * 130
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M", "BTC_MAX_FILLS": "2", "BTC_ORDER_USD": "1.50"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                bot.wallet = _StubWallet()  # type: ignore[assignment]
+                bot.predict_ws.connected = True
+                bot.predict_ws.wallet_jwt = "jwt-live"
+                bot.REPLACE_CONFIRM_FALLBACK_MS = 80
+                try:
+                    t0 = 1_700_000_300_000
+                    bot.now_ms = lambda: t0  # type: ignore[method-assign]
+                    spec = ALL_SPECS["BTC-15M"]
+                    st_ms, en_ms = spec.current_window(t0)
+                    slug = spec.slug_of(st_ms)
+                    ws_st = WindowState(
+                        spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug,
+                        meta=MarketMeta(
+                            market_id="m-ptc", slug=slug, condition_id="0x1", question="BTC 15m",
+                            status="OPEN", trading_status="OPEN", fee_bps=200, neg_risk=False,
+                            yield_bearing=True, up_token="111", down_token="222",
+                            up_index_set=1, down_index_set=2, up_is_first=True,
+                            start_price=50_000.0, resolved_outcome=None, fetched_ms=t0,
+                        ),
+                        line=50_000.0, line_is_oracle=True,
+                    )
+                    ws_st.book = OrderBook("m-ptc", ((0.60, 200.0),), ((0.61, 200.0),), t0, "ws")
+                    ws_st.l1_state.update(ws_st.book, t0)
+                    bot.windows["BTC-15M"] = ws_st
+                    bot.market_id_to_key["m-ptc"] = "BTC-15M"
+                    bot.ledger.upsert_market(slug, "m-ptc", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, t0)
+
+                    # Seed feeds so p_up ~ 0.635 (supports 61c rush_impulse from 60c at_bid!)
+                    bot.spot.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_045.0, 50_045.0, 50_045.0, t0)
+                    bot.perp.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_056.0, 50_056.0, 50_056.0, t0)
+                    bot.perp._basis_ema["BTCUSDT"] = (0.0, t0)
+                    bot.vol_multi["BTCUSDT"] = MultiScaleVol(0.55, 0.55, 0.55, 0.55)
+                    bot.deribit.quotes["BTC"] = type("Q", (), {"atm_iv": 0.60, "ts_ms": t0})()  # type: ignore[assignment]
+                    bot.deribit.quotes["ETH"] = type("Q", (), {"atm_iv": 0.60, "ts_ms": t0})()  # type: ignore[assignment]
+
+                    # Seed existing OPEN at_bid order at 60c:
+                    oh_old = "0x" + "f" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_old, salt=1, mode="live", strategy=STRATEGY_ID, slug=slug,
+                        market_id="m-ptc", spec_key="BTC-15M", asset="BTC", tf="15m", start_ms=st_ms,
+                        side="up", price=0.60, shares=2.5, notional_u=1.50, created_ms=t0 - 1_000,
+                        expiry_ms=en_ms + 60_000, model_p_at_place=0.62, edge_at_place_c=2.0,
+                        placed_bid=0.60, placed_ask=0.61,
+                        ctx_place_json=json.dumps({"p_spot": 0.62, "spot_mid": 50_045.0, "perp_lead": 0.1, "xex": 0.1}),
+                    )
+                    bot.ledger.update_order(oh_old, order_id="oid-old", status="open", now_ms=t0 - 1_000)
+                    bot._refresh_active_keys()
+
+                    created_calls: list[dict[str, Any]] = []
+                    removed_oids: list[list[str]] = []
+                    removed_hashes: list[list[str]] = []
+                    oid_seq = [100]
+
+                    async def _fake_create(body: dict[str, Any], before_send: Any = None) -> dict[str, str]:
+                        oid_seq[0] += 1
+                        created_calls.append(body)
+                        h = str(body["data"]["order"]["hash"]).lower()
+                        return {"order_id": f"oid-new-{oid_seq[0]}", "hash": h, "code": "OK"}
+
+                    async def _fake_rm_oids(ids: list[str]) -> dict[str, list[str]]:
+                        removed_oids.append(list(ids))
+                        return {"removed": list(ids), "noop": []}
+
+                    async def _fake_rm_hashes(hashes: list[str]) -> dict[str, list[str]]:
+                        removed_hashes.append(list(hashes))
+                        return {"removed": list(hashes), "noop": []}
+
+                    bot.api.create_order = _fake_create  # type: ignore[method-assign]
+                    bot.api.remove_orders = _fake_rm_oids  # type: ignore[method-assign]
+                    bot.api.remove_orders_by_hash = _fake_rm_hashes  # type: ignore[method-assign]
+
+                    # --- Case A: Place-Then-Cancel probe gets async WS rejectedPostOnly -> old 60c NEVER cancelled! ---
+                    await bot.step_keys(["BTC-15M"], allow_place=True, wait_submits=True)
+                    self.assertEqual(len(created_calls), 1)
+                    self.assertEqual(removed_oids, [])  # Old order NOT cancelled before WS verdict!
+                    nh1 = str(created_calls[0]["data"]["order"]["hash"]).lower()
+                    self.assertIn(nh1, bot._replace_old_by_new)
+                    self.assertIn(oh_old, bot._replacing_old_hashes)
+
+                    # Async Wallet WS rejectedPostOnly arrives -> cancels timer, keeps old 60c intact!
+                    bot._on_wallet_event(
+                        {"type": "orderNotAccepted", "orderHash": nh1, "orderId": "oid-new-101", "reason": "rejectedPostOnly"},
+                        t0 + 40,
+                    )
+                    await asyncio.sleep(0.10)  # Past 80ms fallback -> MUST STILL NOT cancel old 60c!
+                    self.assertEqual(removed_oids, [])
+                    self.assertEqual(bot.ledger.get_order(oh_old)["status"], "open")  # type: ignore[index]
+                    self.assertNotIn(oh_old, bot._replacing_old_hashes)
+
+                    # --- Case B: Clear wall -> next Place-Then-Cancel gets Wallet WS orderAccepted -> cancels old 60c at 0ms! ---
+                    bot._post_only_wall.clear()
+                    await bot.step_keys(["BTC-15M"], allow_place=True, wait_submits=True)
+                    self.assertEqual(len(created_calls), 2)
+                    nh2 = str(created_calls[1]["data"]["order"]["hash"]).lower()
+                    self.assertEqual(removed_oids, [])
+                    bot._on_wallet_event({"type": "orderAccepted", "orderHash": nh2, "orderId": "oid-new-102"}, t0 + 120)
+                    if bot._inflight_cancels:
+                        await asyncio.gather(*list(bot._inflight_cancels), return_exceptions=True)
+                    self.assertEqual(removed_oids, [["oid-old"]])
+                    self.assertEqual(bot.ledger.get_order(oh_old)["status"], "cancelled_pending_check")  # type: ignore[index]
+
+                    # --- Case C: Fallback timer (80ms) fires if Wallet WS drops orderAccepted! ---
+                    removed_oids.clear()
+                    bot.ledger.update_order(nh2, status="cancelled", final_checked_ms=t0 + 150)
+                    oh_old2 = "0x" + "e" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_old2, salt=2, mode="live", strategy=STRATEGY_ID, slug=slug,
+                        market_id="m-ptc", spec_key="BTC-15M", asset="BTC", tf="15m", start_ms=st_ms,
+                        side="up", price=0.60, shares=2.5, notional_u=1.50, created_ms=t0 - 1_000,
+                        expiry_ms=en_ms + 60_000, model_p_at_place=0.62, edge_at_place_c=2.0,
+                        placed_bid=0.60, placed_ask=0.61,
+                        ctx_place_json=json.dumps({"p_spot": 0.62, "spot_mid": 50_045.0, "perp_lead": 0.1, "xex": 0.1}),
+                    )
+                    bot.ledger.update_order(oh_old2, order_id="oid-old2", status="open", now_ms=t0 - 1_000)
+                    bot._refresh_active_keys()
+                    await bot.step_keys(["BTC-15M"], allow_place=True, wait_submits=True)
+                    self.assertEqual(removed_oids, [])
+                    await asyncio.sleep(0.11)  # > 80ms fallback
+                    if bot._inflight_cancels:
+                        await asyncio.gather(*list(bot._inflight_cancels), return_exceptions=True)
+                    self.assertEqual(removed_oids, [["oid-old2"]])
+
+                    # --- Case D: Final fill slot (1/2 filled) disables Place-Then-Cancel & falls back to safe serial cancel! ---
+                    removed_oids.clear()
+                    seq_d: list[str] = []
+                    nh3 = str(created_calls[-1]["data"]["order"]["hash"]).lower()
+                    bot.ledger.update_order(nh3, status="cancelled", final_checked_ms=t0 + 200)
+                    bot.ledger.record_fill(
+                        order_hash="0x" + "7" * 64, order_id="oid-fill-1", mode="live", strategy=STRATEGY_ID,
+                        slug=slug, spec_key="BTC-15M", asset="BTC", tf="15m", side="up", fill_ms=t0 - 5_000,
+                        shares=2.5, price=0.60, source="test",
+                        place_rtt_ms=50, fill_book_mid=0.605, ctx_json="{}",
+                    )
+                    oh_old3 = "0x" + "d" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_old3, salt=3, mode="live", strategy=STRATEGY_ID, slug=slug,
+                        market_id="m-ptc", spec_key="BTC-15M", asset="BTC", tf="15m", start_ms=st_ms,
+                        side="up", price=0.60, shares=2.5, notional_u=1.50, created_ms=t0 - 1_000,
+                        expiry_ms=en_ms + 60_000, model_p_at_place=0.62, edge_at_place_c=2.0,
+                        placed_bid=0.60, placed_ask=0.61,
+                        ctx_place_json=json.dumps({"p_spot": 0.62, "spot_mid": 50_045.0, "perp_lead": 0.1, "xex": 0.1}),
+                    )
+                    bot.ledger.update_order(oh_old3, order_id="oid-old3", status="open", now_ms=t0 - 1_000)
+                    bot._refresh_active_keys()
+
+                    async def _seq_create(body: dict[str, Any], before_send: Any = None) -> dict[str, str]:
+                        seq_d.append("create")
+                        return await _fake_create(body, before_send=before_send)
+
+                    async def _seq_rm(ids: list[str]) -> dict[str, list[str]]:
+                        seq_d.append(f"cancel:{','.join(ids)}")
+                        return await _fake_rm_oids(ids)
+
+                    bot.api.create_order = _seq_create  # type: ignore[method-assign]
+                    bot.api.remove_orders = _seq_rm  # type: ignore[method-assign]
+                    await bot.step_keys(["BTC-15M"], allow_place=True, wait_submits=True)
+                    # Serial cancel MUST finish BEFORE new order creation (zero overlap, _replace_old_by_new empty!)
+                    self.assertEqual(seq_d, ["cancel:oid-old3", "create"])
+                    self.assertEqual(bot._replace_old_by_new, {})
+                    self.assertEqual(bot._replacing_old_hashes, set())
+
+                    # --- Case E: Parallel oid + hash cancel dispatch (neither blocks the other!) ---
+                    ev_oid_started = asyncio.Event()
+                    ev_hash_started = asyncio.Event()
+
+                    async def _barrier_rm_oids(ids: list[str]) -> dict[str, list[str]]:
+                        ev_oid_started.set()
+                        await asyncio.wait_for(ev_hash_started.wait(), timeout=1.0)
+                        return {"removed": list(ids), "noop": []}
+
+                    async def _barrier_rm_hashes(hashes: list[str]) -> dict[str, list[str]]:
+                        ev_hash_started.set()
+                        await asyncio.wait_for(ev_oid_started.wait(), timeout=1.0)
+                        return {"removed": list(hashes), "noop": []}
+
+                    bot.api.remove_orders = _barrier_rm_oids  # type: ignore[method-assign]
+                    bot.api.remove_orders_by_hash = _barrier_rm_hashes  # type: ignore[method-assign]
+                    oh_a = "0x" + "5" * 64
+                    oh_b = "0x" + "6" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_a, salt=4, mode="live", strategy=STRATEGY_ID, slug=slug,
+                        market_id="m-ptc", spec_key="BTC-15M", asset="BTC", tf="15m", start_ms=st_ms,
+                        side="up", price=0.60, shares=2.5, notional_u=1.50, created_ms=t0,
+                        expiry_ms=en_ms + 60_000, model_p_at_place=0.62, edge_at_place_c=2.0,
+                        placed_bid=0.60, placed_ask=0.61, ctx_place_json="{}",
+                    )
+                    bot.ledger.update_order(oh_a, order_id="oid-par-a", status="open", now_ms=t0)
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh_b, salt=5, mode="live", strategy=STRATEGY_ID, slug=slug,
+                        market_id="m-ptc", spec_key="BTC-15M", asset="BTC", tf="15m", start_ms=st_ms,
+                        side="up", price=0.61, shares=2.5, notional_u=1.525, created_ms=t0,
+                        expiry_ms=en_ms + 60_000, model_p_at_place=0.63, edge_at_place_c=2.0,
+                        placed_bid=0.60, placed_ask=0.61, ctx_place_json="{}",
+                    )
+                    bot._inflight_submit_hashes.add(oh_b)
+                    # If sequential, this would deadlock and timeout! Passing proves TRUE parallel execution!
+                    await bot._execute_live_cancels_http(
+                        [(dict(bot.ledger.get_order(oh_a)), "spot_shield", "急跌", None)],  # type: ignore[arg-type]
+                        [(dict(bot.ledger.get_order(oh_b)), "spot_shield", "急跌", None)],  # type: ignore[arg-type]
+                        t0 + 300,
+                    )
+                    self.assertTrue(ev_oid_started.is_set() and ev_hash_started.is_set())
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

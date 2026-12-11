@@ -810,12 +810,12 @@ def _http_sync(
 
 
 class PredictApi:
-    """Async Predict.fun REST API client with isolated Express Cancel pool & single-flight JWT auth."""
+    """Async Predict.fun REST API client with isolated Express Cancel & Order pools + single-flight JWT auth."""
 
-    PARALLEL = 12
-    READ_PARALLEL = 6
-    WRITE_WORKERS = 3
-    CANCEL_WORKERS = 4
+    PARALLEL = 18
+    READ_PARALLEL = 8
+    WRITE_WORKERS = 6
+    CANCEL_WORKERS = 6
     BACKOFF_SECONDS = 20.0
     SESSION_MAX_IDLE_S = 45.0  # Legacy reference threshold; hot-path _get_session never tears down warm sockets!
     WARM_IDLE_S = 15.0         # Proactively warm idle hot-pool sockets every 15s off the trading hot path!
@@ -828,6 +828,7 @@ class PredictApi:
     JWT_SOFT_REFRESH_S = 300.0
     JWT_CANCEL_HARD_MARGIN_S = 30.0
     _CANCEL_PATHS: frozenset[str] = frozenset({"/orders/remove", "/orders/remove-by-hash"})
+    _WRITE_PATHS: frozenset[str] = frozenset({"/orders"})
 
     def __init__(self, base: str, api_key: str = "", wallet: Wallet | None = None):
         self.base = base.rstrip("/")
@@ -943,11 +944,12 @@ class PredictApi:
         min_idle_s: float | None = None,
         include_cancel: bool = True,
         cancel_budget: int | None = None,
+        write_budget: int | None = None,
     ) -> int:
-        """Keep `_cancel_pool` (4) and `_write_pool` (3) TCP+TLS sockets warm off the trading hot path.
+        """Keep `_cancel_pool` (6) and `_write_pool` (6) TCP+TLS sockets warm off the trading hot path.
 
-        Pass `include_cancel=False` to skip `_cancel_pool`, or `cancel_budget=2` while orders are resting
-        so at least 2 of 4 cancel workers ALWAYS remain 100% free for instant primary + hedged cancel.
+        Pass `cancel_budget=2` / `write_budget=2` while trading so at least 4 of 6 workers in BOTH
+        dedicated pools ALWAYS remain 100% free for instant parallel cancels and order placements.
         """
         if _requests is None or not probe_path or self._warming or self.cooldown_left(is_cancel=False) > 0:
             return 0
@@ -968,10 +970,18 @@ class PredictApi:
                     loop.run_in_executor(self._cancel_pool, self._warm_worker_sync, url, hdrs, idle_thr, 0.015)
                     for _ in range(n_cancel)
                 )
-            tasks.extend(
-                loop.run_in_executor(self._write_pool, self._warm_worker_sync, url, hdrs, idle_thr, 0.015)
-                for _ in range(self.WRITE_WORKERS)
+            n_write = (
+                self.WRITE_WORKERS
+                if write_budget is None
+                else max(0, min(self.WRITE_WORKERS, int(write_budget)))
             )
+            if n_write > 0:
+                tasks.extend(
+                    loop.run_in_executor(self._write_pool, self._warm_worker_sync, url, hdrs, idle_thr, 0.015)
+                    for _ in range(n_write)
+                )
+            if not tasks:
+                return 0
             results = await asyncio.gather(*tasks, return_exceptions=True)
             warmed = 0
             for res in results:
@@ -1015,6 +1025,7 @@ class PredictApi:
     ) -> Any:
         is_cancel = path in self._CANCEL_PATHS
         use_cancel_lane = is_cancel or bypass_cooldown
+        is_place = (method.upper() == "POST") and (path in self._WRITE_PATHS)
         left = self.cooldown_left(is_cancel=use_cancel_lane)
         if left > 0:
             raise ApiError(f"Predict 限流冷却中（剩 {left:.0f}s）", status=429, retry_after=left)
@@ -1022,7 +1033,11 @@ class PredictApi:
             payload = {}
         self.calls += 1
         loop = asyncio.get_running_loop()
-        pool = self._cancel_pool if use_cancel_lane else (self._write_pool if priority else self._read_pool)
+        # Strict 3-lane physical thread isolation:
+        #   - `_cancel_pool` (6): cancel & emergency cancel auth ONLY
+        #   - `_write_pool`  (6): POST /orders placement ONLY (never blocked by reconcile GETs or reads!)
+        #   - `_read_pool`   (8): market reads, auth, and priority reconcile GETs
+        pool = self._cancel_pool if use_cancel_lane else (self._write_pool if is_place else self._read_pool)
         allow_stale_retry = (method == "GET") or is_cancel
         allow_timeout_retry = is_cancel
 
@@ -1060,7 +1075,7 @@ class PredictApi:
                         self.rate_limit_hits.append(now_m)
                 raise
 
-        if use_cancel_lane:
+        if use_cancel_lane or is_place:
             raw = await _do()
         elif priority:
             async with self._gate:
