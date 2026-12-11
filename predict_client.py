@@ -277,10 +277,10 @@ def _eth_deps() -> Any:
         import eth_abi
         import eth_utils
         from eth_account import Account
-        from eth_account.messages import SignableMessage, _hash_eip191_message, encode_defunct, encode_typed_data
+        from eth_account.messages import _hash_eip191_message, encode_defunct, encode_typed_data
     except ImportError as exc:
         raise RuntimeError("实盘签名需要安装 eth-account：pip install -r requirements.txt") from exc
-    _ETH_DEPS_CACHE = (Account, encode_defunct, encode_typed_data, _hash_eip191_message, eth_abi, eth_utils, SignableMessage)
+    _ETH_DEPS_CACHE = (Account, encode_defunct, encode_typed_data, _hash_eip191_message, eth_abi, eth_utils)
     return _ETH_DEPS_CACHE
 
 
@@ -324,7 +324,8 @@ class Wallet:
     """EOA or Predict smart account (Kernel 0.3.1) signer with precomputed EIP-712 domain caches."""
 
     def __init__(self, private_key: str, chain_id: int = 56, predict_account: str = ""):
-        Account, encode_defunct, encode_typed_data, hash_eip191, eth_abi, eth_utils, SignableMessage = _eth_deps()
+        Account, encode_defunct, encode_typed_data, hash_eip191, eth_abi, eth_utils = _eth_deps()
+        from eth_account.messages import SignableMessage
         if chain_id not in ADDRESSES:
             raise ValueError(f"不支持的 chain_id={chain_id}（仅支持 BNB 主网 56）")
         self.chain_id = chain_id

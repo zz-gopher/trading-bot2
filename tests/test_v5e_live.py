@@ -759,10 +759,13 @@ class TestSignerParityAndMarkoutAndNoop(unittest.TestCase):
         except ImportError:
             self.skipTest("eth-account not installed in local system python")
 
-        from predict_client import Wallet, make_post_only_body
+        from chain_ops import BnbChainClient
+        from predict_client import Wallet, _eth_deps, make_post_only_body
 
+        self.assertEqual(len(_eth_deps()), 6)
         dummy_pk = "0x" + "11" * 32
         dummy_kernel = "0x2222222222222222222222222222222222222222"
+        self.assertEqual(len(BnbChainClient.encode("balanceOf(address)", ["address"], [dummy_kernel])), 36)
         w_eoa = Wallet(dummy_pk, chain_id=56)
         w_ker = Wallet(dummy_pk, chain_id=56, predict_account=dummy_kernel)
 
@@ -4342,6 +4345,14 @@ class TestHotPathExpressOrder(unittest.TestCase):
             _eip712_u256(-1)
         with self.assertRaises(ValueError):
             _eip712_addr("0x1234")
+
+        # Verify _eth_deps() preserves 6-tuple contract expected by chain_ops.py
+        import ast
+        tree = ast.parse((ROOT / "predict_client.py").read_text(encoding="utf-8"))
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_eth_deps")
+        tuples = [n for n in ast.walk(fn) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Tuple)]
+        self.assertTrue(tuples)
+        self.assertEqual(len(tuples[-1].value.elts), 6)
 
 
 if __name__ == "__main__":
