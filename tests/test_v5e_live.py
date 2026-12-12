@@ -84,6 +84,7 @@ def _make_ctx(
     perp_lead_bps: float = 0.5,
     perp_obi_5: float | None = 0.2,
     perp_ofi_5s: float | None = 0.1,
+    perp_ofi_1s: float | None = None,
     spot_ofi_5s: float | None = 0.1,
     mom_3s_bps: float | None = 0.4,
     mom_10s_bps: float | None = 0.8,
@@ -129,6 +130,7 @@ def _make_ctx(
         mom_10s_bps=mom_10s_bps,
         book=bk,
         l1_state=st,
+        perp_ofi_1s=perp_ofi_1s,
     )
 
 
@@ -382,15 +384,15 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             self.assertGreaterEqual(intent.notional_u, 1.50 - 1e-6)
             self.assertLessEqual(intent.notional_u, 1.52)
 
-            # Verify model-led pricing (margin=1.5c, Model-BookMid<=5.0c, no Ask1 pre-block in live mode):
-            # 1) 1c spread (60/61c) with p_up=0.65 (Mod-Mid=+4.5c<=5.0c):
+            # Verify model-led pricing (margin=0.8c, Model-BookMid<=3.5c, no Ask1 pre-block in live mode):
+            # 1) 1c spread (60/61c) with p_up=0.635 (Mod-Mid=+3.0c<=3.5c):
             #    - Live (allow_cross_ask_probe=True): probes 61c (+1c ahead of stale Ask1 via isPostOnly)!
             #    - Paper (allow_cross_ask_probe=False): caps to 60c (Ask1 - 1c)
             ctx_sp1 = _make_ctx(now_ms=now_ms, spot_mid=50_050.0, up_bid=0.60, up_ask=0.61)
             it_sp1_live, n_sp1_live = evaluate_v5e_entry(
                 cfg, ctx_sp1, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.65,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.635,
                 allow_cross_ask_probe=True,
             )
             self.assertIsNotNone(it_sp1_live, n_sp1_live)
@@ -399,7 +401,7 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             it_sp1, n_sp1 = evaluate_v5e_entry(
                 cfg, ctx_sp1, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.65,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.635,
                 allow_cross_ask_probe=False,
             )
             self.assertIsNotNone(it_sp1, n_sp1)
@@ -420,17 +422,17 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             self.assertIsNotNone(it_sp1_ok, n_sp1_ok)
             assert it_sp1_ok is not None
             self.assertAlmostEqual(it_sp1_ok.price, 0.60)
-            # 2) 4c spread (60/64c, mid=62c) with p_up=0.665 (Mod-Mid=+4.5c<=5.0c) -> anti-overpay caps strictly to 61c (NOT 65c!)
+            # 2) 4c spread (60/64c, mid=62c) with p_up=0.650 (Mod-Mid=+3.0c<=3.5c) -> anti-overpay caps strictly to 61c (NOT 64c!)
             ctx_sp4 = _make_ctx(now_ms=now_ms, spot_mid=50_050.0, up_bid=0.60, up_ask=0.64)
             it_sp4, n_sp4 = evaluate_v5e_entry(
                 cfg, ctx_sp4, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.665,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.650,
             )
             self.assertIsNotNone(it_sp4, n_sp4)
             assert it_sp4 is not None
             self.assertAlmostEqual(it_sp4.price, 0.61)
-            self.assertAlmostEqual(it_sp4.edge_c, 5.5, places=4)
+            self.assertAlmostEqual(it_sp4.edge_c, 4.0, places=4)
             # 3) 2c spread (63/65c) with p_up=0.656 (px_model=64c = Bid1+1c) -> strict REQUIRE_TOP_IMPROVE passes at 64c!
             it_i3, n_i3 = evaluate_v5e_entry(
                 cfg_strict, ctx_btc, now_ms,
@@ -462,7 +464,7 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             it_sp1_strict, n_sp1_strict = evaluate_v5e_entry(
                 cfg_strict, ctx_sp1, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.65,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.635,
                 allow_cross_ask_probe=False,
             )
             self.assertIsNone(it_sp1_strict)
@@ -482,12 +484,12 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             )
             self.assertIsNone(it_cap_strict)
 
-            # 5) Anti-10ms-self-cancel pre-entry guards: mom3 <= -2.0bp, perp_lead <= -1.5bp, perp_obi<=-0.50 & ofi<=-0.35 MUST block entry!
+            # 5) Anti-10ms-self-cancel pre-entry guards: mom3 <= -2.0bp, perp_lead <= -1.5bp, perp_obi<=-0.45 & ofi<=-0.35 MUST block entry!
             ctx_m3 = _make_ctx(now_ms=now_ms, spot_mid=50_050.0, up_bid=0.60, up_ask=0.62, mom_3s_bps=-2.5)
             it_m3, n_m3 = evaluate_v5e_entry(
                 cfg_strict, ctx_m3, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.655,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.635,
             )
             self.assertIsNone(it_m3)
             self.assertIn("币安3s逆向", n_m3)
@@ -496,16 +498,16 @@ class TestRiskCageAndStopLoss(unittest.TestCase):
             it_pl, n_pl = evaluate_v5e_entry(
                 cfg_strict, ctx_pl, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.655,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.635,
             )
             self.assertIsNone(it_pl)
             self.assertIn("永续逆向", n_pl)
 
-            ctx_oo = _make_ctx(now_ms=now_ms, spot_mid=50_050.0, up_bid=0.60, up_ask=0.62, perp_obi_5=-0.60, perp_ofi_5s=-0.40)
+            ctx_oo = _make_ctx(now_ms=now_ms, spot_mid=50_050.0, up_bid=0.60, up_ask=0.62, perp_obi_5=-0.50, perp_ofi_5s=-0.40)
             it_oo, n_oo = evaluate_v5e_entry(
                 cfg_strict, ctx_oo, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.66,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.64,
             )
             self.assertIsNone(it_oo)
             self.assertIn("永续深度+OFI逆向", n_oo)
@@ -1856,7 +1858,7 @@ class TestAuditRegressionGuards(unittest.TestCase):
             now_ms = 1_700_000_300_000
             # Zero-drift Stage-2 pricing: perp_obi_5=+0.95 NEVER inflates p_xex above p_spot!
             ctx_place = _make_ctx(
-                now_ms=now_ms, spot_mid=50_110.0, up_bid=0.64, up_ask=0.66,
+                now_ms=now_ms, spot_mid=50_110.0, up_bid=0.65, up_ask=0.67,
                 sigma_har=1.10, deribit_iv=1.15, xex_lead_bps=0.2,
                 perp_obi_5=0.95, perp_ofi_5s=0.40, spot_ofi_5s=0.30, mom_3s_bps=0.5,
             )
@@ -2553,7 +2555,7 @@ class TestAuditRegressionGuards(unittest.TestCase):
             it_obi, note_obi = evaluate_v5e_entry(
                 cfg, ctx_adv, now_ms,
                 market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.655,  # Mod-Mid=4.5c <= 5.0c
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.635,  # Mod-Mid=2.5c <= 3.5c
             )
             self.assertIsNone(it_obi)
             self.assertIn("本盘口卖压逆向", note_obi)
@@ -3055,17 +3057,17 @@ class TestAuditRegressionGuards(unittest.TestCase):
                 assert it_probe is not None
                 self.assertAlmostEqual(it_probe.price, 0.61)
 
-                #    (b) Wide book 60/66c (mid=63c), p_up=0.675 (Mod-Mid=+4.5c<=5.0c, edge=6.5c) -> PASSES at 61c (Bid1+1c)!
+                #    (b) Wide book 60/66c (mid=63c), p_up=0.660 (Mod-Mid=+3.0c<=3.5c, edge=5.0c) -> PASSES at 61c (Bid1+1c)!
                 ctx_wide = _make_ctx(now_ms=now_ms, spot_mid=50_050.0, up_bid=0.60, up_ask=0.66, xex_lead_bps=0.2)
                 it_w, n_w = evaluate_v5e_entry(
                     cfg_def, ctx_wide, now_ms,
                     market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
-                    unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.675,
+                    unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.660,
                 )
                 self.assertIsNotNone(it_w, n_w)
                 assert it_w is not None
                 self.assertAlmostEqual(it_w.price, 0.61)
-                self.assertAlmostEqual(it_w.edge_c, 6.5, places=4)
+                self.assertAlmostEqual(it_w.edge_c, 5.0, places=4)
 
                 #    (c) Hard-disagree 69/70c (mid=69.5c), p_up=0.750 (Mod-Mid=+5.5c > 5.0c) -> BLOCKED!
                 ctx_hard = _make_ctx(now_ms=now_ms, spot_mid=50_050.0, up_bid=0.69, up_ask=0.70, xex_lead_bps=0.2)
@@ -4527,16 +4529,29 @@ class TestParallelPlaceCancelAndQueueTop(unittest.TestCase):
             now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.62, up_bid_sz=400.0,
             xex_lead_bps=0.1, perp_lead_bps=0.1, mom_3s_bps=0.0,
         )
-        # 1) At +100ms (< 350ms grace): MUST NOT chase into 61c thick tail AND MUST NOT cancel yet (protects against flashes)!
+        # 1) On healthy perp OBI (+0.2): survives +350ms (<= 1500ms healthy grace), then cancels cleanly at +1500ms!
         self.assertIsNone(
             evaluate_v5e_cancel(ord_p1, ctx_b2, now_ms, 0.630, is_book_event=True, bid2_since_ms=now_ms - 100)
         )
-        # 2) At +350ms (>= 350ms grace): new bid1 persisted -> cancels bid2 cleanly via drift!
-        sig_b2 = evaluate_v5e_cancel(ord_p1, ctx_b2, now_ms, 0.630, is_book_event=False, bid2_since_ms=now_ms - 350)
+        self.assertIsNone(
+            evaluate_v5e_cancel(ord_p1, ctx_b2, now_ms, 0.630, is_book_event=False, bid2_since_ms=now_ms - 350)
+        )
+        sig_b2 = evaluate_v5e_cancel(ord_p1, ctx_b2, now_ms, 0.630, is_book_event=False, bid2_since_ms=now_ms - 1_500)
         self.assertIsNotNone(sig_b2)
         assert sig_b2 is not None
         self.assertEqual(sig_b2.source, "drift")
         self.assertIn("买二滞留超时", sig_b2.reason)
+
+        # 2) On bearish perp OBI (-0.40 <= -0.35): tightens back to 350ms fast bid2 cancel!
+        ctx_b2_adv = _make_ctx(
+            now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.62, up_bid_sz=400.0,
+            xex_lead_bps=0.1, perp_lead_bps=0.1, perp_obi_5=-0.40, mom_3s_bps=0.0,
+        )
+        sig_b2_adv = evaluate_v5e_cancel(ord_p1, ctx_b2_adv, now_ms, 0.630, is_book_event=False, bid2_since_ms=now_ms - 350)
+        self.assertIsNotNone(sig_b2_adv)
+        assert sig_b2_adv is not None
+        self.assertEqual(sig_b2_adv.source, "drift")
+        self.assertIn("350ms", sig_b2_adv.reason)
 
         # 3) Even at +50ms (< 350ms), if model supports sb+1c (62c, p=0.642 -> 2.2c >= 1.8c) & rush_impulse >=1.5bp:
         #    IMMEDIATELY leapfrogs straight to 62c (replace_price=0.62, NOT 61c)!
@@ -4609,9 +4624,9 @@ class TestParallelPlaceCancelAndQueueTop(unittest.TestCase):
                     bot.market_id_to_key["m-ptc"] = "BTC-15M"
                     bot.ledger.upsert_market(slug, "m-ptc", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, t0)
 
-                    # Seed feeds so p_up ~ 0.635 (supports 61c rush_impulse from 60c at_bid!)
-                    bot.spot.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_045.0, 50_045.0, 50_045.0, t0)
-                    bot.perp.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_056.0, 50_056.0, 50_056.0, t0)
+                    # Seed feeds so p_up ~ 0.629 (Mod-Mid=+2.4c<=3.5c, supports 61c rush_impulse from 60c at_bid!)
+                    bot.spot.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_038.0, 50_038.0, 50_038.0, t0)
+                    bot.perp.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 50_049.0, 50_049.0, 50_049.0, t0)
                     bot.perp._basis_ema["BTCUSDT"] = (0.0, t0)
                     bot.vol_multi["BTCUSDT"] = MultiScaleVol(0.55, 0.55, 0.55, 0.55)
                     bot.deribit.quotes["BTC"] = type("Q", (), {"atm_iv": 0.60, "ts_ms": t0})()  # type: ignore[assignment]
@@ -4625,7 +4640,7 @@ class TestParallelPlaceCancelAndQueueTop(unittest.TestCase):
                         side="up", price=0.60, shares=2.5, notional_u=1.50, created_ms=t0 - 1_000,
                         expiry_ms=en_ms + 60_000, model_p_at_place=0.62, edge_at_place_c=2.0,
                         placed_bid=0.60, placed_ask=0.61,
-                        ctx_place_json=json.dumps({"p_spot": 0.62, "spot_mid": 50_045.0, "perp_lead": 0.1, "xex": 0.1}),
+                        ctx_place_json=json.dumps({"p_spot": 0.62, "spot_mid": 50_038.0, "perp_lead": 0.1, "xex": 0.1}),
                     )
                     bot.ledger.update_order(oh_old, order_id="oid-old", status="open", now_ms=t0 - 1_000)
                     bot._refresh_active_keys()
@@ -4693,7 +4708,7 @@ class TestParallelPlaceCancelAndQueueTop(unittest.TestCase):
                         side="up", price=0.60, shares=2.5, notional_u=1.50, created_ms=t0 - 1_000,
                         expiry_ms=en_ms + 60_000, model_p_at_place=0.62, edge_at_place_c=2.0,
                         placed_bid=0.60, placed_ask=0.61,
-                        ctx_place_json=json.dumps({"p_spot": 0.62, "spot_mid": 50_045.0, "perp_lead": 0.1, "xex": 0.1}),
+                        ctx_place_json=json.dumps({"p_spot": 0.62, "spot_mid": 50_038.0, "perp_lead": 0.1, "xex": 0.1}),
                     )
                     bot.ledger.update_order(oh_old2, order_id="oid-old2", status="open", now_ms=t0 - 1_000)
                     bot._refresh_active_keys()
@@ -4722,7 +4737,7 @@ class TestParallelPlaceCancelAndQueueTop(unittest.TestCase):
                         side="up", price=0.60, shares=2.5, notional_u=1.50, created_ms=t0 - 1_000,
                         expiry_ms=en_ms + 60_000, model_p_at_place=0.62, edge_at_place_c=2.0,
                         placed_bid=0.60, placed_ask=0.61,
-                        ctx_place_json=json.dumps({"p_spot": 0.62, "spot_mid": 50_045.0, "perp_lead": 0.1, "xex": 0.1}),
+                        ctx_place_json=json.dumps({"p_spot": 0.62, "spot_mid": 50_038.0, "perp_lead": 0.1, "xex": 0.1}),
                     )
                     bot.ledger.update_order(oh_old3, order_id="oid-old3", status="open", now_ms=t0 - 1_000)
                     bot._refresh_active_keys()
@@ -4784,6 +4799,310 @@ class TestParallelPlaceCancelAndQueueTop(unittest.TestCase):
                         t0 + 300,
                     )
                     self.assertTrue(ev_oid_started.is_set() and ev_hash_started.is_set())
+                finally:
+                    bot.close()
+
+        asyncio.run(_run())
+
+
+class TestMarkoutShieldAndHygieneUpgrades(unittest.TestCase):
+    def test_item1_ofi_1s_and_perp_shield_solo_obi_hysteresis(self) -> None:
+        from feeds import DepthFlowTracker
+
+        # 1) DepthFlowTracker computes 1s OFI independently from 5s OFI (reversals not blocked by old 3s rally!)
+        tr = DepthFlowTracker(["BTCUSDT"], ofi_prior_usd=100_000.0)
+        t0 = 1_700_000_000_000
+        tr.on_depth("BTCUSDT", [[50000.0, 2.0]], [[50001.0, 2.0]], t0)
+        # Strong buy wave at t0 + 100ms
+        tr.on_depth("BTCUSDT", [[50000.0, 12.0]], [[50001.0, 1.0]], t0 + 100)
+        # Reversal sell wave 2.5s later -> 5s OFI still positive, 1s OFI flips sharply negative!
+        m_rev = tr.on_depth("BTCUSDT", [[50000.0, 8.0]], [[50001.0, 5.0]], t0 + 2_600)
+        assert m_rev is not None
+        self.assertIsNotNone(m_rev.ofi_5s)
+        self.assertIsNotNone(m_rev.ofi_1s)
+        assert m_rev.ofi_5s is not None and m_rev.ofi_1s is not None
+        self.assertGreater(m_rev.ofi_5s, 0.0)
+        self.assertLess(m_rev.ofi_1s, -0.25)
+
+        # 2) Cancel shield: solo p_obi5 <= -0.75 fires EVEN with positive p_ofi5=+0.50!
+        now_ms = 1_700_000_300_000
+        ord_up = {
+            "slug": "btc-updown-15m-1700000100", "side": "up", "price": 0.61, "placed_bid": 0.60, "shares": 2.5,
+            "created_ms": now_ms - 1_000, "model_p_at_place": 0.63,
+            "ctx_place_json": json.dumps({"p_spot": 0.63, "spot_mid": 50_050.0, "perp_lead": 0.1, "xex": 0.1}),
+        }
+        ctx_solo = _make_ctx(
+            now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.62,
+            perp_obi_5=-0.76, perp_ofi_5s=0.50, perp_ofi_1s=0.10, xex_lead_bps=0.1, perp_lead_bps=0.1, mom_3s_bps=0.0,
+        )
+        sig_solo = evaluate_v5e_cancel(ord_up, ctx_solo, now_ms, 0.63, is_book_event=False)
+        self.assertIsNotNone(sig_solo)
+        assert sig_solo is not None
+        self.assertEqual(sig_solo.source, "perp_shield")
+
+        # 3) Cancel shield: p_obi5 <= -0.60 AND p_ofi1s <= -0.25 fires EVEN with positive p_ofi5=+0.40!
+        ctx_1s = _make_ctx(
+            now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.62,
+            perp_obi_5=-0.62, perp_ofi_5s=0.40, perp_ofi_1s=-0.28, xex_lead_bps=0.1, perp_lead_bps=0.1, mom_3s_bps=0.0,
+        )
+        sig_1s = evaluate_v5e_cancel(ord_up, ctx_1s, now_ms, 0.63, is_book_event=False)
+        self.assertIsNotNone(sig_1s)
+        assert sig_1s is not None
+        self.assertEqual(sig_1s.source, "perp_shield")
+
+        # 4) Entry hysteresis: solo p_obi5 <= -0.55 blocked; (-0.46, ofi_1s=-0.22) blocked; (-0.50, ofi_1s=+0.10) allowed!
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M", "REQUIRE_TOP_IMPROVE": "true"})
+            ctx_blk_solo = _make_ctx(
+                now_ms=now_ms, up_bid=0.60, up_ask=0.62, perp_obi_5=-0.56, perp_ofi_5s=0.40, perp_ofi_1s=0.10,
+            )
+            it_bs, note_bs = evaluate_v5e_entry(
+                cfg, ctx_blk_solo, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.63,
+            )
+            self.assertIsNone(it_bs)
+            self.assertIn("永续五档偏空", note_bs)
+
+            ctx_blk_1s = _make_ctx(
+                now_ms=now_ms, up_bid=0.60, up_ask=0.62, perp_obi_5=-0.46, perp_ofi_5s=0.40, perp_ofi_1s=-0.22,
+            )
+            it_b1, note_b1 = evaluate_v5e_entry(
+                cfg, ctx_blk_1s, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.63,
+            )
+            self.assertIsNone(it_b1)
+            self.assertIn("1sOFI逆向", note_b1)
+
+            ctx_ok = _make_ctx(
+                now_ms=now_ms, up_bid=0.60, up_ask=0.62, perp_obi_5=-0.50, perp_ofi_5s=0.40, perp_ofi_1s=0.10,
+            )
+            it_ok, note_ok = evaluate_v5e_entry(
+                cfg, ctx_ok, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.63,
+            )
+            self.assertIsNotNone(it_ok, note_ok)
+
+    def test_item2_plus1c_book_shield_confirms_on_perp_obi_or_book_obi(self) -> None:
+        now_ms = 1_700_000_300_000
+        place_ctx = json.dumps({"p_spot": 0.63, "spot_mid": 50_050.0, "perp_lead": 0.1, "xex": 0.1})
+        ord_p1 = {
+            "slug": "btc-updown-15m-1700000100", "side": "up", "price": 0.61, "placed_bid": 0.60, "shares": 2.5,
+            "created_ms": now_ms - 1_000, "model_p_at_place": 0.63, "ctx_place_json": place_ctx,
+        }
+        # 75% L1 pull with 150 shares remaining & flat spot/perp price:
+        # (a) perp_obi_5 <= -0.35 -> MUST fire book_shield immediately!
+        st1 = L1PullState()
+        st1.update(OrderBook("m1", ((0.61, 600.0),), ((0.62, 100.0),), now_ms - 300, "ws"), now_ms - 300)
+        ctx_pobi = _make_ctx(
+            now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.62, up_bid_sz=150.0, up_ask_sz=100.0,
+            l1_state=st1, xex_lead_bps=0.1, perp_lead_bps=0.1, perp_obi_5=-0.38, mom_3s_bps=0.0,
+        )
+        st1.update(ctx_pobi.book, now_ms)  # type: ignore[arg-type]
+        sig1 = evaluate_v5e_cancel(ord_p1, ctx_pobi, now_ms, 0.63, is_book_event=True)
+        self.assertIsNotNone(sig1)
+        assert sig1 is not None
+        self.assertEqual(sig1.source, "book_shield")
+
+        # (b) Predict top-3 book OBI <= -0.25 (150 bid vs 300 ask -> -0.333) -> MUST fire book_shield immediately!
+        st2 = L1PullState()
+        st2.update(OrderBook("m1", ((0.61, 600.0),), ((0.62, 300.0),), now_ms - 300, "ws"), now_ms - 300)
+        ctx_bobi = _make_ctx(
+            now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.62, up_bid_sz=150.0, up_ask_sz=300.0,
+            l1_state=st2, xex_lead_bps=0.1, perp_lead_bps=0.1, perp_obi_5=0.10, mom_3s_bps=0.0,
+        )
+        st2.update(ctx_bobi.book, now_ms)  # type: ignore[arg-type]
+        sig2 = evaluate_v5e_cancel(ord_p1, ctx_bobi, now_ms, 0.63, is_book_event=True)
+        self.assertIsNotNone(sig2)
+        assert sig2 is not None
+        self.assertEqual(sig2.source, "book_shield")
+
+    def test_item3_4_5_7_hedge_delay_max_diff_atm_narrow_and_spot_up_no_false_cancel(self) -> None:
+        from predict_client import PredictApi
+
+        # Item 3: 65ms hedged cancel delay
+        self.assertAlmostEqual(PredictApi.CANCEL_HEDGE_DELAY_S, 0.065, places=6)
+
+        now_ms = 1_700_000_300_000
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M", "REQUIRE_TOP_IMPROVE": "true"})
+
+            # Item 4: MAX_MODEL_BOOK_DIFF_C = 3.5c
+            ctx_60 = _make_ctx(now_ms=now_ms, up_bid=0.60, up_ask=0.62)  # mid=61c
+            it_ok, n_ok = evaluate_v5e_entry(
+                cfg, ctx_60, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.644,  # +3.4c <= 3.5c
+            )
+            self.assertIsNotNone(it_ok, n_ok)
+            it_hi, n_hi = evaluate_v5e_entry(
+                cfg, ctx_60, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.646,  # +3.6c > 3.5c
+            )
+            self.assertIsNone(it_hi)
+            self.assertIn("3.5¢", n_hi)
+
+            # Item 5: 50-59c narrow 1c spread blocked, 50-59c 2c spread & 60-95c 1c spread allowed!
+            ctx_atm_1c = _make_ctx(now_ms=now_ms, up_bid=0.55, up_ask=0.56)
+            it_a1, n_a1 = evaluate_v5e_entry(
+                cfg, ctx_atm_1c, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.58, allow_cross_ask_probe=True,
+            )
+            self.assertIsNone(it_a1)
+            self.assertIn("平值窄盘口禁开", n_a1)
+
+            ctx_atm_2c = _make_ctx(now_ms=now_ms, up_bid=0.54, up_ask=0.56)
+            it_a2, n_a2 = evaluate_v5e_entry(
+                cfg, ctx_atm_2c, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.57, allow_cross_ask_probe=True,
+            )
+            self.assertIsNotNone(it_a2, n_a2)
+            assert it_a2 is not None
+            self.assertAlmostEqual(it_a2.price, 0.55)
+
+            ctx_60_1c = _make_ctx(now_ms=now_ms, up_bid=0.60, up_ask=0.61)
+            it_60, n_60 = evaluate_v5e_entry(
+                cfg, ctx_60_1c, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.63, allow_cross_ask_probe=True,
+            )
+            self.assertIsNotNone(it_60, n_60)
+            assert it_60 is not None
+            self.assertAlmostEqual(it_60.price, 0.61)
+
+        # Item 7: xex_shield & perp_shield pulse MUST NOT false-cancel when Binance Spot jumped UP (+1.5bp)!
+        p_base = compute_v5e_p_up(_make_ctx(now_ms=now_ms, spot_mid=50_040.0), now_ms)
+        assert p_base is not None
+        ord_up = {
+            "slug": "btc-updown-15m-1700000100", "side": "up", "price": 0.61, "placed_bid": 0.60, "shares": 2.5,
+            "created_ms": now_ms - 500, "model_p_at_place": p_base,
+            "ctx_place_json": json.dumps({"p_spot": p_base, "spot_mid": 50_040.0, "perp_lead": 0.1, "xex": 0.1}),
+        }
+        # Spot rallied +1.5bp (50040 -> 50047.5) while OKX/Perp stayed flat -> xex=-1.4bp, perp=-1.6bp (lag artifact!)
+        ctx_spot_up = _make_ctx(
+            now_ms=now_ms, spot_mid=50_047.5, up_bid=0.61, up_ask=0.62,
+            xex_lead_bps=-1.4, perp_lead_bps=-1.6, perp_obi_5=0.20, mom_3s_bps=2.0,
+        )
+        self.assertIsNone(evaluate_v5e_cancel(ord_up, ctx_spot_up, now_ms, p_base + 0.01, is_book_event=False))
+
+        # Real external drop while spot is flat (+0.0bp): d_xex = -1.5bp <= -0.6bp -> MUST fire xex_shield!
+        ctx_xex_real = _make_ctx(
+            now_ms=now_ms, spot_mid=50_040.0, up_bid=0.61, up_ask=0.62,
+            xex_lead_bps=-1.4, perp_lead_bps=0.0, perp_obi_5=0.10, mom_3s_bps=0.0,
+        )
+        sig_xr = evaluate_v5e_cancel(ord_up, ctx_xex_real, now_ms, p_base, is_book_event=False)
+        self.assertIsNotNone(sig_xr)
+        assert sig_xr is not None
+        self.assertEqual(sig_xr.source, "xex_shield")
+
+        # Real perp drop while spot is flat (+0.0bp): d_perp = -1.7bp <= -0.6bp -> MUST fire perp_shield!
+        ctx_perp_real = _make_ctx(
+            now_ms=now_ms, spot_mid=50_040.0, up_bid=0.61, up_ask=0.62,
+            xex_lead_bps=0.0, perp_lead_bps=-1.6, perp_obi_5=0.10, mom_3s_bps=0.0,
+        )
+        sig_pr = evaluate_v5e_cancel(ord_up, ctx_perp_real, now_ms, p_base, is_book_event=False)
+        self.assertIsNotNone(sig_pr)
+        assert sig_pr is not None
+        self.assertEqual(sig_pr.source, "perp_shield")
+
+    def test_item6_matching_cancel_suppression_and_markout_age_cap(self) -> None:
+        from feeds import SpotTick
+        from pricing_v5e import MultiScaleVol
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M"})
+                bot = V5ELiveBot(cfg)
+                bot.mode = "live"
+                try:
+                    t0 = 1_700_000_300_000
+                    bot.now_ms = lambda: t0  # type: ignore[method-assign]
+                    spec = ALL_SPECS["BTC-15M"]
+                    st_ms, en_ms = spec.current_window(t0)
+                    slug = spec.slug_of(st_ms)
+                    ws_st = WindowState(
+                        spec=spec, start_ms=st_ms, end_ms=en_ms, slug=slug,
+                        meta=MarketMeta(
+                            market_id="m-hyg", slug=slug, condition_id="0x1", question="BTC 15m",
+                            status="OPEN", trading_status="OPEN", fee_bps=200, neg_risk=False,
+                            yield_bearing=True, up_token="111", down_token="222",
+                            up_index_set=1, down_index_set=2, up_is_first=True,
+                            start_price=50_000.0, resolved_outcome=None, fetched_ms=t0,
+                        ),
+                        line=50_000.0, line_is_oracle=True,
+                    )
+                    ws_st.book = OrderBook("m-hyg", ((0.61, 200.0),), ((0.62, 200.0),), t0, "ws")
+                    ws_st.l1_state.update(ws_st.book, t0)
+                    bot.windows["BTC-15M"] = ws_st
+                    bot.ledger.upsert_market(slug, "m-hyg", "BTC-15M", "BTC", "15m", st_ms, en_ms, 50_000.0, True, t0)
+
+                    # Seed feeds with severe spot drop that WOULD trigger spot_shield!
+                    bot.spot.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 49_980.0, 49_980.0, 49_980.0, t0)
+                    bot.perp.ticks["BTCUSDT"] = SpotTick("BTCUSDT", 49_980.0, 49_980.0, 49_980.0, t0)
+                    bot.perp._basis_ema["BTCUSDT"] = (0.0, t0)
+                    bot.vol_multi["BTCUSDT"] = MultiScaleVol(0.55, 0.55, 0.55, 0.55)
+                    bot.deribit.quotes["BTC"] = type("Q", (), {"atm_iv": 0.60, "ts_ms": t0})()  # type: ignore[assignment]
+
+                    oh = "0x" + "9" * 64
+                    bot.ledger.record_order_prepared(
+                        order_hash=oh, salt=1, mode="live", strategy=STRATEGY_ID, slug=slug,
+                        market_id="m-hyg", spec_key="BTC-15M", asset="BTC", tf="15m", start_ms=st_ms,
+                        side="up", price=0.61, shares=2.5, notional_u=1.525, created_ms=t0 - 1_000,
+                        expiry_ms=en_ms + 60_000, model_p_at_place=0.63, edge_at_place_c=2.0,
+                        placed_bid=0.60, placed_ask=0.61,
+                        ctx_place_json=json.dumps({"p_spot": 0.63, "spot_mid": 50_050.0, "perp_lead": 0.0, "xex": 0.0}),
+                    )
+                    bot.ledger.update_order(oh, order_id="oid-mhyg", status="open", now_ms=t0 - 1_000)
+                    bot._refresh_active_keys()
+
+                    rm_calls: list[list[str]] = []
+
+                    async def _mock_rm(ids: list[str]) -> dict[str, list[str]]:
+                        rm_calls.append(list(ids))
+                        return {"removed": list(ids), "noop": []}
+
+                    async def _noop_rec(*_a: Any, **_kw: Any) -> None:
+                        return None
+
+                    bot.api.remove_orders = _mock_rm  # type: ignore[method-assign]
+                    bot._reconcile_live_order = _noop_rec  # type: ignore[method-assign]
+
+                    # 1) Wallet WS orderMarketMatchPlan suppresses wasted cancel HTTP during 2s BNB settlement!
+                    bot._on_wallet_event({"type": "orderMarketMatchPlan", "orderHash": oh, "orderId": "oid-mhyg"}, t0)
+                    self.assertIn(oh, bot._matching_hashes)
+                    await bot.step_keys(["BTC-15M"], allow_place=False, wait_submits=True)
+                    self.assertEqual(rm_calls, [])
+
+                    # 2) If on-chain tx fails (orderTransactionFailed), suppression clears and shield fires immediately!
+                    bot._on_wallet_event({"type": "orderTransactionFailed", "orderHash": oh, "orderId": "oid-mhyg"}, t0 + 100)
+                    self.assertNotIn(oh, bot._matching_hashes)
+                    bot.now_ms = lambda: t0 + 100  # type: ignore[method-assign]
+                    await bot.step_keys(["BTC-15M"], allow_place=False, wait_submits=True)
+                    self.assertEqual(rm_calls, [["oid-mhyg"]])
+
+                    # 3) Markout backfill age cap: late-reconciled fill (+61s) MUST NOT pollute markout_5s_c or 30s_c!
+                    fid_late = bot.ledger.record_fill(
+                        order_hash="0x" + "8" * 64, order_id="oid-late", mode="live", strategy=STRATEGY_ID,
+                        slug=slug, spec_key="BTC-15M", asset="BTC", tf="15m", side="up",
+                        fill_ms=t0 + 61_000, shares=2.5, price=0.61, source="predict_api:FILLED",
+                        place_rtt_ms=50, fill_book_mid=0.50, ctx_json="{}", match_ms=t0,
+                    )
+                    fid_ok = bot.ledger.record_fill(
+                        order_hash="0x" + "7" * 64, order_id="oid-ok", mode="live", strategy=STRATEGY_ID,
+                        slug=slug, spec_key="BTC-15M", asset="BTC", tf="15m", side="up",
+                        fill_ms=t0 + 57_000, shares=2.5, price=0.61, source="predict_api:FILLED",
+                        place_rtt_ms=50, fill_book_mid=0.615, ctx_json="{}", match_ms=t0 + 55_000,
+                    )
+                    bot.now_ms = lambda: t0 + 61_500  # type: ignore[method-assign]
+                    ws_st.book = OrderBook("m-hyg", ((0.64, 200.0),), ((0.66, 200.0),), t0 + 61_500, "ws")
+                    bot.backfill_markouts()
+                    row_late = bot.ledger.conn.execute(
+                        "SELECT markout_5s_c, markout_30s_c, markout_120s_c FROM fills WHERE fill_id=?", (fid_late,)
+                    ).fetchone()
+                    row_ok = bot.ledger.conn.execute(
+                        "SELECT markout_5s_c, markout_30s_c FROM fills WHERE fill_id=?", (fid_ok,)
+                    ).fetchone()
+                    self.assertIsNone(row_late["markout_5s_c"])
+                    self.assertIsNone(row_late["markout_30s_c"])
+                    self.assertAlmostEqual(row_ok["markout_5s_c"], 4.0, places=3)
+                    self.assertIsNone(row_ok["markout_30s_c"])
                 finally:
                     bot.close()
 

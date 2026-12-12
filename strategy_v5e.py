@@ -44,8 +44,10 @@ ALLOWED_TFS: frozenset[str] = frozenset({"15m"})
 
 MIN_PRICE = 0.50
 MAX_PRICE = 0.95
+ATM_NARROW_PRICE_MAX = 0.60     # 平值高敏区上限(<60¢)：仅禁止1¢窄盘口硬跨卖一，2¢+宽盘口及60-95¢全价差照常做
+ATM_MIN_SPREAD = 0.02           # 平值高敏区(<60¢)最低盘口价差要求(2¢)
 MODEL_LED_MARGIN_C = 0.8        # 模型主导心理价安全垫：px_model = floor(model_p - 0.8¢)（贴合短周期最优半宽 ~0.7-0.8¢）
-MAX_MODEL_BOOK_DIFF_C = 5.0     # 盘口防呆红线：model_p - book_mid > 5.0¢ 停手（防突发波动 HAR 滞后硬刚市场）
+MAX_MODEL_BOOK_DIFF_C = 3.5     # 盘口防呆红线：model_p - book_mid > 3.5¢ 停手（防突发波动 HAR 滞后硬刚市场）
 ALLOW_BID2_PREPOSITION = False  # 可选买二(买一-1¢)提前占坑开关：默认关闭，支持 .env 与控制台热切换
 CHASE_TOP_HYST_C = 0.3          # 主动追新队首滞回缓冲：新价位至少保留 0.8+0.3=1.1¢ 余量，防边界乒乓
 CHASE_RUSH_BPS = 1.5            # 外部现货/永续/OKX 顺向急拉 >=1.5bp 时允许不等旧盘口撤旧追新抢跑
@@ -78,21 +80,31 @@ CANCEL_BOOK_L1_MIN_PEAK = 50.0  # 巨鲸陪跑峰深度底线（并 >= 3x 自身
 CANCEL_BOOK_IMPROVE_THIN_SHARES = 30.0  # +1¢ 抢队首单 book_shield 判真抽干残余深度上限: max(30, 5*自身股数)
 CANCEL_BOOK_IMPROVE_SPOT_BPS = -0.20    # +1¢ 抢队首单 book_shield 同步现货转弱确认阈值
 CANCEL_BOOK_IMPROVE_EXT_BPS = -0.40     # +1¢ 抢队首单 book_shield 同步永续/跨所转弱确认阈值
+CANCEL_BOOK_IMPROVE_PERP_OBI = -0.35    # +1¢ 抢队首单 book_shield 同步永续五档偏空确认阈值
+CANCEL_BOOK_IMPROVE_BOOK_OBI = -0.25    # +1¢ 抢队首单 book_shield 同步本盘口前三档卖压确认阈值
 CANCEL_XEX_BPS = -1.2
 ENTRY_PERP_BPS = -1.0           # 入场永续逆向拦截线（与撤单 -1.5bp 拉开 0.5bp 滞回死区）
 CANCEL_PERP_BPS = -1.5
+CANCEL_EXT_SPOT_MAX_UP_BPS = 0.20       # 币安现货相对挂单已顺向拉升 >+0.20bp 时，禁止因 OKX/永续滞后负基差误撤
+CANCEL_EXT_ACTUAL_DROP_BPS = -0.60      # xex_shield / perp脉冲 需确认外部所真实价格相对挂单时新跌 <=-0.60bp
 CANCEL_DUAL_EXT_LEAD_BPS = -0.50  # 双所共振提前撤：币安永续与 OKX/Bybit 同时逆向 <= -0.50bp
 CANCEL_DUAL_EXT_DROP_BPS = -0.30  # 且相对挂单瞬间，两所实际价格均已新跌 <= -0.30bp（防刚挂即自撤乒乓）
-ENTRY_PERP_OBI = -0.50          # 入场永续深度+OFI 拦截线（与撤单 -0.65/-0.50 拉开滞回死区，根治 0.2s 边界乒乓）
-ENTRY_PERP_OFI = -0.35
-CANCEL_PERP_OBI = -0.65
-CANCEL_PERP_OFI = -0.50
+ENTRY_PERP_OBI_SOLO = -0.55     # 入场永续五档偏空直拦线（与撤单 -0.75 拉开 0.20 滞回死区，防乒乓）
+CANCEL_PERP_OBI_SOLO = -0.75    # 永续五档极端压顶直撤线（不再被 5s 慢窗 ofi_5s 锁死）
+ENTRY_PERP_OBI = -0.45          # 入场永续深度+1s短窗OFI拦截线（与撤单 -0.60/-0.25 拉开滞回死区）
+ENTRY_PERP_OFI_1S = -0.20
+ENTRY_PERP_OFI = -0.35          # 兼容无 1s OFI 时的 5s OFI 兜底入场线
+CANCEL_PERP_OBI = -0.60
+CANCEL_PERP_OFI_1S = -0.25
+CANCEL_PERP_OFI = -0.50         # 兼容无 1s OFI 时的 5s OFI 兜底撤单线
 CANCEL_MOM3_BPS = -2.0
 CANCEL_SPOT_DROP_BPS = -1.2     # 挂单后现货回撤 >=1.2bp 立刻急撤，根治冲高回落 mom3 致盲
 CANCEL_DP_C = -1.2
 CANCEL_EDGE_C = 0.0             # 公允价跌破挂单价(买贵了)即撤，匹配贴公允价做市门槛
 CANCEL_DRIFT_PX = 0.02
-CANCEL_BID2_GRACE_MS = 350      # 被别人顶成买二(sb==px+1¢)的闪现观察窗：350ms内消失保原队首，满350ms撤买二防毒单
+CANCEL_BID2_GRACE_MS = 1_500    # 健康盘口买二容忍窗：1500ms内等待上方闪烁单退去保原队首，避免350ms频繁自杀
+CANCEL_BID2_ADVERSE_GRACE_MS = 350   # 币安永续五档偏空(p_obi5<=-0.35)时仍保持350ms快撤买二防扫穿
+CANCEL_BID2_ADVERSE_PERP_OBI = -0.35
 
 ENTRY_THROTTLE_MS = 0           # 零人为发单延迟（320 RPS 高频配额，事件驱动立即抢队首）
 POST_CANCEL_BLIND_LOCK_MS = 2_000  # 仅用于 noop 未知成交撤单的兜底盲锁（即时对账确认后立刻解锁）
@@ -206,6 +218,7 @@ class MarketContext:
     spot_exch_ms: int | None = None
     perp_recv_ms: int | None = None
     xex_recv_ms: int | None = None
+    perp_ofi_1s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -404,6 +417,7 @@ def build_feature_snapshot_json(
         "bybit": round(ctx.bybit_lead_bps * side_sign, 2) if ctx.bybit_lead_bps is not None else None,
         "perp_lead": round(ctx.perp_lead_bps * side_sign, 2),
         "p_obi5": round(ctx.perp_obi_5 * side_sign, 3) if ctx.perp_obi_5 is not None else None,
+        "p_ofi1": round(ctx.perp_ofi_1s * side_sign, 3) if ctx.perp_ofi_1s is not None else None,
         "p_ofi5": round(ctx.perp_ofi_5s * side_sign, 3) if ctx.perp_ofi_5s is not None else None,
         "s_ofi5": round(ctx.spot_ofi_5s * side_sign, 3) if ctx.spot_ofi_5s is not None else None,
         "mom3": round(ctx.mom_3s_bps * side_sign, 2) if ctx.mom_3s_bps is not None else None,
@@ -446,6 +460,7 @@ def evaluate_v5e_cancel(
     perp_s = ctx.perp_lead_bps * s
     mom3_s = (ctx.mom_3s_bps * s) if ctx.mom_3s_bps is not None else None
     p_obi_s = (ctx.perp_obi_5 * s) if ctx.perp_obi_5 is not None else None
+    p_ofi1_s = (ctx.perp_ofi_1s * s) if ctx.perp_ofi_1s is not None else None
     p_ofi_s = (ctx.perp_ofi_5s * s) if ctx.perp_ofi_5s is not None else None
 
     px = float(order["price"])
@@ -492,6 +507,16 @@ def evaluate_v5e_cancel(
     spot_drop_bps: float | None = None
     if spot_at_place is not None and math.isfinite(ctx.spot_mid) and ctx.spot_mid > 0.0:
         spot_drop_bps = ((ctx.spot_mid - spot_at_place) / spot_at_place) * 10_000.0 * s
+    d_perp_bps: float | None = (
+        (spot_drop_bps + (perp_s - perp_at_place))
+        if (spot_drop_bps is not None and perp_at_place is not None)
+        else None
+    )
+    d_xex_bps: float | None = (
+        (spot_drop_bps + (xex_s - xex_at_place))
+        if (spot_drop_bps is not None and xex_at_place is not None and xex_s is not None)
+        else None
+    )
 
     # 1) Companion whale L1 rug-pull shield (only when book is at/below our price & peak >= max(50, 3x own shares))
     placed_bid_f = float(order.get("placed_bid") or 0.0)
@@ -499,6 +524,12 @@ def evaluate_v5e_cancel(
     is_improve_order = (placed_bid_f > 0.0) and (px > placed_bid_f + 1e-4)
     if ctx.book is not None:
         sb_now, _, _, l1d_now = side_book(ctx.book, s)
+        raw_bk_obi_c = ctx.book.obi(3)
+        bk_obi_c = (
+            float(raw_bk_obi_c) * s
+            if (raw_bk_obi_c is not None and math.isfinite(raw_bk_obi_c))
+            else None
+        )
         if sb_now > 0.0 and sb_now <= px + 1e-4:
             min_peak = max(CANCEL_BOOK_L1_MIN_PEAK, 3.0 * order_sh)
             l1_pk = ctx.l1_state.peak_depth(s)
@@ -507,12 +538,14 @@ def evaluate_v5e_cancel(
                 trigger_book_shield = True
                 if is_improve_order:
                     # +1c queue-top orders sit ahead of the old L1 whale; ignore calm-spot whale repositioning
-                    # unless our level was swept below, residual depth is nearly empty, or external feeds weaken!
+                    # unless our level was swept below, residual depth is nearly empty, or external/book depth weakens!
                     thin_l1 = l1d_now <= max(CANCEL_BOOK_IMPROVE_THIN_SHARES, 5.0 * order_sh)
                     ext_adverse = (
                         (spot_drop_bps is not None and spot_drop_bps <= CANCEL_BOOK_IMPROVE_SPOT_BPS)
                         or (perp_s <= CANCEL_BOOK_IMPROVE_EXT_BPS)
                         or (xex_s is not None and xex_s <= CANCEL_BOOK_IMPROVE_EXT_BPS)
+                        or (p_obi_s is not None and p_obi_s <= CANCEL_BOOK_IMPROVE_PERP_OBI)
+                        or (bk_obi_c is not None and bk_obi_c <= CANCEL_BOOK_IMPROVE_BOOK_OBI)
                     )
                     trigger_book_shield = (sb_now < px - 1e-4) or thin_l1 or ext_adverse
                 if trigger_book_shield:
@@ -523,21 +556,32 @@ def evaluate_v5e_cancel(
                     )
 
     if xex_s is not None and xex_s <= CANCEL_XEX_BPS:
-        return CancelSignal("xex_shield", f"OKX/Bybit逆向急跳({xex_s:+.2f}bp)", True)
+        spot_not_up = (spot_drop_bps is None) or (spot_drop_bps <= CANCEL_EXT_SPOT_MAX_UP_BPS)
+        ext_real_drop = (d_xex_bps is None) or (d_xex_bps <= CANCEL_EXT_ACTUAL_DROP_BPS)
+        if spot_not_up and ext_real_drop:
+            d_txt = f"/Δ{d_xex_bps:+.2f}bp" if d_xex_bps is not None else ""
+            return CancelSignal("xex_shield", f"OKX/Bybit逆向急跳({xex_s:+.2f}bp{d_txt})", True)
     if perp_s <= CANCEL_PERP_BPS:
-        return CancelSignal("perp_shield", f"永续逆向脉冲({perp_s:+.2f}bp)", True)
-    if (p_obi_s is not None and p_obi_s <= CANCEL_PERP_OBI) and (p_ofi_s is not None and p_ofi_s <= CANCEL_PERP_OFI):
-        return CancelSignal("perp_shield", f"永续深度+OFI逆向翻转({p_obi_s:+.2f}/{p_ofi_s:+.2f})", True)
+        spot_not_up = (spot_drop_bps is None) or (spot_drop_bps <= CANCEL_EXT_SPOT_MAX_UP_BPS)
+        perp_real_drop = (d_perp_bps is None) or (d_perp_bps <= CANCEL_EXT_ACTUAL_DROP_BPS)
+        if spot_not_up and perp_real_drop:
+            d_txt = f"/Δ{d_perp_bps:+.2f}bp" if d_perp_bps is not None else ""
+            return CancelSignal("perp_shield", f"永续逆向脉冲({perp_s:+.2f}bp{d_txt})", True)
+    if p_obi_s is not None and p_obi_s <= CANCEL_PERP_OBI_SOLO:
+        return CancelSignal("perp_shield", f"永续五档极端压顶({p_obi_s:+.2f}<={CANCEL_PERP_OBI_SOLO:+.2f})", True)
+    if p_obi_s is not None and p_obi_s <= CANCEL_PERP_OBI:
+        if p_ofi1_s is not None:
+            if p_ofi1_s <= CANCEL_PERP_OFI_1S:
+                return CancelSignal("perp_shield", f"永续深度+1sOFI逆向翻转({p_obi_s:+.2f}/{p_ofi1_s:+.2f})", True)
+        elif p_ofi_s is not None and p_ofi_s <= CANCEL_PERP_OFI:
+            return CancelSignal("perp_shield", f"永续深度+OFI逆向翻转({p_obi_s:+.2f}/{p_ofi_s:+.2f})", True)
     # Dual-venue consensus NEW drop after placement: catches Binance Perp + OKX/Bybit co-dropping [-1.2..-0.5bp]
     # BEFORE Binance spot ticks or book_shield sees the post-sweep empty L1 (delta check prevents post-entry ping-pong).
     if (
-        spot_drop_bps is not None
-        and perp_at_place is not None
-        and xex_at_place is not None
+        d_perp_bps is not None
+        and d_xex_bps is not None
         and xex_s is not None
     ):
-        d_perp_bps = spot_drop_bps + (perp_s - perp_at_place)
-        d_xex_bps = spot_drop_bps + (xex_s - xex_at_place)
         if (
             perp_s <= CANCEL_DUAL_EXT_LEAD_BPS
             and xex_s <= CANCEL_DUAL_EXT_LEAD_BPS
@@ -585,6 +629,7 @@ def evaluate_v5e_cancel(
         )
         wall_blocks = (post_only_wall_px is not None) and (target_px >= post_only_wall_px - 1e-6)
         book_mid_diff_c = (p_side - sm) * 100.0
+        atm_narrow_block = (target_px < ATM_NARROW_PRICE_MAX - 1e-6) and (round(sa - sb, 4) < ATM_MIN_SPREAD - 1e-6)
         if (
             sb > 0.0
             and sa > sb
@@ -592,6 +637,7 @@ def evaluate_v5e_cancel(
             and not already_ahead_at_bbo
             and target_px > px + 1e-6
             and not wall_blocks
+            and not atm_narrow_block
             and target_px <= MAX_PRICE + 1e-9
             and book_mid_diff_c <= MAX_MODEL_BOOK_DIFF_C + 1e-9
             and (p_side - target_px) * 100.0 >= (MODEL_LED_MARGIN_C + CHASE_TOP_HYST_C - 1e-9)
@@ -618,16 +664,22 @@ def evaluate_v5e_cancel(
                     replace_price=target_px,
                 )
 
-    # Bid2 flash grace window (350ms): survive brief <350ms competitor flickers without losing our #1 queue spot,
-    # then cancel cleanly once the new bid1 persists >=350ms (and we cannot leapfrog to sb+1c) so we never camp at bid2!
-    if ctx.book is not None and bid2_since_ms is not None and (now_ms - bid2_since_ms) >= CANCEL_BID2_GRACE_MS:
-        sb_b2, _, _, _ = side_book(ctx.book, s)
-        if sb_b2 >= px + 0.01 - 1e-6:
-            return CancelSignal(
-                "drift",
-                f"买二滞留超时({now_ms - bid2_since_ms}ms>={CANCEL_BID2_GRACE_MS}ms:{px*100:.0f}¢<买一{sb_b2*100:.0f}¢)",
-                False,
-            )
+    # Adaptive Bid2 grace window: 1500ms on healthy perp depth (survives competitor flickers without losing #1 queue),
+    # tightening to 350ms whenever Binance Perp L5 depth already leans bearish (`p_obi_s <= -0.35`)!
+    if ctx.book is not None and bid2_since_ms is not None:
+        eff_bid2_grace_ms = (
+            CANCEL_BID2_ADVERSE_GRACE_MS
+            if (p_obi_s is not None and p_obi_s <= CANCEL_BID2_ADVERSE_PERP_OBI)
+            else CANCEL_BID2_GRACE_MS
+        )
+        if (now_ms - bid2_since_ms) >= eff_bid2_grace_ms:
+            sb_b2, _, _, _ = side_book(ctx.book, s)
+            if sb_b2 >= px + 0.01 - 1e-6:
+                return CancelSignal(
+                    "drift",
+                    f"买二滞留超时({now_ms - bid2_since_ms}ms>={eff_bid2_grace_ms}ms:{px*100:.0f}¢<买一{sb_b2*100:.0f}¢)",
+                    False,
+                )
 
     return None
 
@@ -750,6 +802,13 @@ def evaluate_v5e_entry(
 
         if not (MIN_PRICE <= px <= MAX_PRICE):
             continue
+        # 平值高敏区(<60¢)禁止在1¢窄盘口硬跨卖一/接刀，保留2¢+宽盘口及60-95¢全价差
+        side_sp = round(sa - sb, 4)
+        if px < ATM_NARROW_PRICE_MAX - 1e-6 and side_sp < ATM_MIN_SPREAD - 1e-6:
+            reject_notes.append(
+                f"{side_lbl} 平值窄盘口禁开({px*100:.0f}¢<{ATM_NARROW_PRICE_MAX*100:.0f}¢ 价差{side_sp*100:.0f}¢<2¢)"
+            )
+            continue
         edge_c = (p_side - px) * 100.0
         if edge_c < MODEL_LED_MARGIN_C - 1e-9:
             reject_notes.append(f"{side_lbl} edge={edge_c:+.1f}¢<{MODEL_LED_MARGIN_C:.1f}¢")
@@ -772,10 +831,19 @@ def evaluate_v5e_entry(
             reject_notes.append(f"{'UP' if s>0 else 'DN'} 永续逆向({perp_s:+.2f}bp)")
             continue
         p_obi_s = (ctx.perp_obi_5 * s) if ctx.perp_obi_5 is not None else None
+        p_ofi1_s = (ctx.perp_ofi_1s * s) if ctx.perp_ofi_1s is not None else None
         p_ofi_s = (ctx.perp_ofi_5s * s) if ctx.perp_ofi_5s is not None else None
-        if (p_obi_s is not None and p_obi_s <= ENTRY_PERP_OBI) and (p_ofi_s is not None and p_ofi_s <= ENTRY_PERP_OFI):
-            reject_notes.append(f"{'UP' if s>0 else 'DN'} 永续深度+OFI逆向({p_obi_s:+.2f}/{p_ofi_s:+.2f})")
+        if p_obi_s is not None and p_obi_s <= ENTRY_PERP_OBI_SOLO:
+            reject_notes.append(f"{side_lbl} 永续五档偏空({p_obi_s:+.2f})")
             continue
+        if p_obi_s is not None and p_obi_s <= ENTRY_PERP_OBI:
+            if p_ofi1_s is not None:
+                if p_ofi1_s <= ENTRY_PERP_OFI_1S:
+                    reject_notes.append(f"{side_lbl} 永续深度+1sOFI逆向({p_obi_s:+.2f}/{p_ofi1_s:+.2f})")
+                    continue
+            elif p_ofi_s is not None and p_ofi_s <= ENTRY_PERP_OFI:
+                reject_notes.append(f"{side_lbl} 永续深度+OFI逆向({p_obi_s:+.2f}/{p_ofi_s:+.2f})")
+                continue
         mom3_s = (ctx.mom_3s_bps * s) if ctx.mom_3s_bps is not None else None
         if mom3_s is not None and mom3_s <= CANCEL_MOM3_BPS:
             reject_notes.append(f"{'UP' if s>0 else 'DN'} 币安3s逆向({mom3_s:+.2f}bp)")

@@ -144,6 +144,10 @@ class V5ELiveBot:
     CANCEL_RETRY_FAST_MAX_FAILS = 3
     POST_ONLY_WALL_TTL_MS = 1_000
     REPLACE_CONFIRM_FALLBACK_MS = 150
+    MATCHING_CANCEL_SUPPRESS_MS = 5_000
+    MARKOUT_5S_MAX_AGE_MS = 15_000
+    MARKOUT_30S_MAX_AGE_MS = 50_000
+    MARKOUT_120S_MAX_AGE_MS = 180_000
     UNKNOWN_404_MIN_CHECKS = 6
     UNKNOWN_404_SPAN_MS = 15_000
     UNKNOWN_404_MIN_AGE_MS = 20_000
@@ -239,6 +243,7 @@ class V5ELiveBot:
         self._cancel_retry_after_ms: dict[str, int] = {}
         self._post_only_wall: dict[tuple[str, str], tuple[float, int]] = {}
         self._bid2_since_ms: dict[str, int] = {}
+        self._matching_hashes: dict[str, int] = {}
         self._replace_old_by_new: dict[str, tuple[dict[str, Any], str, str, str | None]] = {}
         self._replacing_old_hashes: set[str] = set()
         self._replace_fallback_timers: dict[str, asyncio.TimerHandle] = {}
@@ -538,6 +543,7 @@ class V5ELiveBot:
                 self._cancel_on_submit.pop(ohash, None)
                 self._clear_cancel_retry(ohash)
                 self._bid2_since_ms.pop(ohash, None)
+                self._matching_hashes.pop(ohash, None)
                 rep_rej = self._clear_replace_link(ohash)
                 src = "post_only_reject" if is_post_only_rej else "order_not_accepted"
                 err_txt = f"WS拒单:{reason or ev_type}"
@@ -586,7 +592,14 @@ class V5ELiveBot:
                 "ordertransactionfailed",
                 "ordermarketmatchplan",
             ):
-                if ev_l != "ordertransactionfailed":
+                if ev_l == "ordertransactionfailed":
+                    self._matching_hashes.pop(ohash, None)
+                    if spec_key:
+                        self.dirty_keys.add(spec_key)
+                        self.express_event.set()
+                else:
+                    if cur_st not in ("filled", "final", "not_found", "rejected"):
+                        self._matching_hashes.setdefault(ohash, now_ms)
                     rep_m = self._clear_replace_link(ohash)
                     if rep_m is not None:
                         self._fire_deferred_replace_cancel(rep_m[0], rep_m[1], rep_m[2], rep_m[3], now_ms)
@@ -899,6 +912,7 @@ class V5ELiveBot:
             spot_exch_ms=tk.exch_ms or None,
             perp_recv_ms=tk_p.recv_ms if tk_p is not None else None,
             xex_recv_ms=self.xex.latest_recv_ms(sym),
+            perp_ofi_1s=pd.ofi_1s if pd else None,
         )
 
     @staticmethod
@@ -1938,6 +1952,7 @@ class V5ELiveBot:
                 self._clear_cancel_retry(ohash)
                 self._match_telemetry.pop(ohash, None)
                 self._bid2_since_ms.pop(ohash, None)
+                self._matching_hashes.pop(ohash, None)
                 self._replacing_old_hashes.discard(ohash)
 
     async def _reconcile_live_order(
@@ -2116,6 +2131,10 @@ class V5ELiveBot:
                     for stale_h in list(self._bid2_since_ms):
                         if stale_h not in active_hashes:
                             self._bid2_since_ms.pop(stale_h, None)
+                if self._matching_hashes:
+                    for stale_h in list(self._matching_hashes):
+                        if stale_h not in active_hashes:
+                            self._matching_hashes.pop(stale_h, None)
                 by_slug: dict[str, list[dict[str, Any]]] = {}
                 for o in active_all:
                     by_slug.setdefault(str(o["slug"]), []).append(o)
@@ -2188,6 +2207,13 @@ class V5ELiveBot:
                             rsn = "安全排空(Drain)撤单" if self.draining else (self.pause_reason or "总止损停机撤单")
                             cancel_batch.append((o, "ops", rsn, None))
                             continue
+                        # Suppress wasted HTTP cancels while Wallet WS confirmed on-chain matching (<5s fail-safe TTL).
+                        oh_m = str(o["order_hash"]).lower()
+                        match_since = self._matching_hashes.get(oh_m)
+                        if match_since is not None:
+                            if (now_ms - match_since) < self.MATCHING_CANCEL_SUPPRESS_MS:
+                                continue
+                            self._matching_hashes.pop(oh_m, None)
                         if ctx is None:
                             # Failsafe cancels that MUST execute even when ctx is None (e.g. Spot WS blip)!
                             left_s_ws = (ws.end_ms - now_ms) / 1000.0
@@ -2656,7 +2682,7 @@ class V5ELiveBot:
                 ref_ms = int(fl.get("match_ms") or fl["fill_ms"])
                 age = now_ms - ref_ms
                 mo_c = (mid - float(fl["price"])) * 100.0
-                if fl["markout_5s_c"] is None and age >= 5_000:
+                if fl["markout_5s_c"] is None and 5_000 <= age <= self.MARKOUT_5S_MAX_AGE_MS:
                     tk_m = self.spot.ticks.get(ws.spec.symbol)
                     self.ledger.update_markout(
                         int(fl["fill_id"]),
@@ -2665,9 +2691,9 @@ class V5ELiveBot:
                         spot_mid=(tk_m.mid if tk_m is not None else None),
                         book_mid=mid,
                     )
-                if fl["markout_30s_c"] is None and age >= 30_000:
+                if fl["markout_30s_c"] is None and 30_000 <= age <= self.MARKOUT_30S_MAX_AGE_MS:
                     self.ledger.update_markout(int(fl["fill_id"]), 30, mo_c)
-                if fl.get("markout_120s_c") is None and age >= 120_000:
+                if fl.get("markout_120s_c") is None and 120_000 <= age <= self.MARKOUT_120S_MAX_AGE_MS:
                     self.ledger.update_markout(int(fl["fill_id"]), 120, mo_c)
 
     async def backfill_markouts_and_settle(self) -> None:

@@ -819,7 +819,7 @@ class PredictApi:
     BACKOFF_SECONDS = 20.0
     SESSION_MAX_IDLE_S = 45.0  # Legacy reference threshold; hot-path _get_session never tears down warm sockets!
     WARM_IDLE_S = 15.0         # Proactively warm idle hot-pool sockets every 15s off the trading hot path!
-    CANCEL_HEDGE_DELAY_S = 0.12
+    CANCEL_HEDGE_DELAY_S = 0.065
     CANCEL_CONNECT_TIMEOUT_S = 0.35
     CANCEL_READ_TIMEOUT_S = 0.45
     CREATE_CONNECT_TIMEOUT_S = 0.40

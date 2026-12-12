@@ -546,6 +546,7 @@ class DepthMetrics:
     ask_usd_20: float
     ofi_5s: float | None
     ofi_15s: float | None
+    ofi_1s: float | None = None
 
 
 class DepthFlowTracker:
@@ -645,6 +646,7 @@ class DepthFlowTracker:
                     q_hist.popleft()
         self._prev_top5[sym] = (top_b, top_a)
 
+        ofi_1s = self._ofi_window(sym, ts_ms, 1_000)
         ofi_5s = self._ofi_window(sym, ts_ms, 5_000)
         ofi_15s = self._ofi_window(sym, ts_ms, 15_000)
         m = DepthMetrics(
@@ -657,6 +659,7 @@ class DepthFlowTracker:
             ask_usd_20=a_usd20,
             ofi_5s=ofi_5s,
             ofi_15s=ofi_15s,
+            ofi_1s=ofi_1s,
         )
         self.latest[sym] = m
         return m
