@@ -87,6 +87,7 @@ ENTRY_PERP_BPS = -1.0           # 入场永续逆向拦截线（与撤单 -1.5bp
 CANCEL_PERP_BPS = -1.5
 CANCEL_EXT_SPOT_MAX_UP_BPS = 0.20       # 币安现货相对挂单已顺向拉升 >+0.20bp 时，禁止因 OKX/永续滞后负基差误撤
 CANCEL_EXT_ACTUAL_DROP_BPS = -0.60      # xex_shield / perp脉冲 需确认外部所真实价格相对挂单时新跌 <=-0.60bp
+ENTRY_DUAL_EXT_BPS = -0.60              # 双外盘共振反向禁开：币安永续与 OKX/Bybit 同时逆向 <= -0.60bp 时不接反抽飞刀
 CANCEL_DUAL_EXT_LEAD_BPS = -0.50  # 双所共振提前撤：币安永续与 OKX/Bybit 同时逆向 <= -0.50bp
 CANCEL_DUAL_EXT_DROP_BPS = -0.30  # 且相对挂单瞬间，两所实际价格均已新跌 <= -0.30bp（防刚挂即自撤乒乓）
 ENTRY_PERP_OBI_SOLO = -0.55     # 入场永续五档偏空直拦线（与撤单 -0.75 拉开 0.20 滞回死区，防乒乓）
@@ -630,6 +631,7 @@ def evaluate_v5e_cancel(
         wall_blocks = (post_only_wall_px is not None) and (target_px >= post_only_wall_px - 1e-6)
         book_mid_diff_c = (p_side - sm) * 100.0
         atm_narrow_block = (target_px < ATM_NARROW_PRICE_MAX - 1e-6) and (round(sa - sb, 4) < ATM_MIN_SPREAD - 1e-6)
+        dual_ext_adverse = (xex_s is not None) and (perp_s <= ENTRY_DUAL_EXT_BPS) and (xex_s <= ENTRY_DUAL_EXT_BPS)
         if (
             sb > 0.0
             and sa > sb
@@ -638,6 +640,7 @@ def evaluate_v5e_cancel(
             and target_px > px + 1e-6
             and not wall_blocks
             and not atm_narrow_block
+            and not dual_ext_adverse
             and target_px <= MAX_PRICE + 1e-9
             and book_mid_diff_c <= MAX_MODEL_BOOK_DIFF_C + 1e-9
             and (p_side - target_px) * 100.0 >= (MODEL_LED_MARGIN_C + CHASE_TOP_HYST_C - 1e-9)
@@ -823,12 +826,16 @@ def evaluate_v5e_entry(
                 reject_notes.append(f"{'UP' if s>0 else 'DN'} 本盘口卖压逆向(obi={bk_obi_s:+.2f})")
                 continue
         # 前置急撤盾对齐：若下单瞬间已触发任一外部逆向撤单线，直接拦在门外，避免发单10ms原地自撤并白罚3秒冷静期
-        if ctx.xex_lead_bps is not None and ctx.xex_lead_bps * s < ENTRY_XEX_MIN_BPS:
-            reject_notes.append(f"{'UP' if s>0 else 'DN'} xex逆向({ctx.xex_lead_bps*s:+.2f}bp)")
+        xex_s = (ctx.xex_lead_bps * s) if ctx.xex_lead_bps is not None else None
+        if xex_s is not None and xex_s < ENTRY_XEX_MIN_BPS:
+            reject_notes.append(f"{side_lbl} xex逆向({xex_s:+.2f}bp)")
             continue
         perp_s = ctx.perp_lead_bps * s
         if perp_s <= ENTRY_PERP_BPS:
-            reject_notes.append(f"{'UP' if s>0 else 'DN'} 永续逆向({perp_s:+.2f}bp)")
+            reject_notes.append(f"{side_lbl} 永续逆向({perp_s:+.2f}bp)")
+            continue
+        if xex_s is not None and perp_s <= ENTRY_DUAL_EXT_BPS and xex_s <= ENTRY_DUAL_EXT_BPS:
+            reject_notes.append(f"{side_lbl} 双外盘共振逆向(perp={perp_s:+.2f}/xex={xex_s:+.2f}bp)")
             continue
         p_obi_s = (ctx.perp_obi_5 * s) if ctx.perp_obi_5 is not None else None
         p_ofi1_s = (ctx.perp_ofi_1s * s) if ctx.perp_ofi_1s is not None else None

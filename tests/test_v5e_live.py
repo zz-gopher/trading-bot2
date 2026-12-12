@@ -5108,6 +5108,84 @@ class TestMarkoutShieldAndHygieneUpgrades(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_dual_ext_adverse_entry_and_chase_top_guard(self) -> None:
+        now_ms = 1_700_000_300_000
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td), {"MARKETS": "BTC-15M", "REQUIRE_TOP_IMPROVE": "true"})
+
+            # 1) Exact live fill #13 scenario: both perp (-0.83bp) & xex (-0.90bp) <= -0.60bp -> MUST block entry!
+            ctx_up_block = _make_ctx(now_ms=now_ms, up_bid=0.60, up_ask=0.62, perp_lead_bps=-0.83, xex_lead_bps=-0.90)
+            it_blk, n_blk = evaluate_v5e_entry(
+                cfg, ctx_up_block, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.64,
+            )
+            self.assertIsNone(it_blk)
+            self.assertIn("双外盘共振逆向", n_blk)
+
+            # Boundary -0.60 / -0.60 also blocked
+            ctx_up_bnd = _make_ctx(now_ms=now_ms, up_bid=0.60, up_ask=0.62, perp_lead_bps=-0.60, xex_lead_bps=-0.60)
+            it_bnd, n_bnd = evaluate_v5e_entry(
+                cfg, ctx_up_bnd, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.64,
+            )
+            self.assertIsNone(it_bnd)
+            self.assertIn("双外盘共振逆向", n_bnd)
+
+            # 2) -0.50 / -0.50 is still allowed (historical m5=+0.43c)
+            ctx_up_50 = _make_ctx(now_ms=now_ms, up_bid=0.60, up_ask=0.62, perp_lead_bps=-0.50, xex_lead_bps=-0.50)
+            it_50, n_50 = evaluate_v5e_entry(
+                cfg, ctx_up_50, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.64,
+            )
+            self.assertIsNotNone(it_50, n_50)
+
+            # 3) Single-venue negative while the other is healthy (+0.10) stays allowed
+            ctx_s1 = _make_ctx(now_ms=now_ms, up_bid=0.60, up_ask=0.62, perp_lead_bps=-0.85, xex_lead_bps=0.10)
+            it_s1, n_s1 = evaluate_v5e_entry(
+                cfg, ctx_s1, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.64,
+            )
+            self.assertIsNotNone(it_s1, n_s1)
+            ctx_s2 = _make_ctx(now_ms=now_ms, up_bid=0.60, up_ask=0.62, perp_lead_bps=0.10, xex_lead_bps=-0.85)
+            it_s2, n_s2 = evaluate_v5e_entry(
+                cfg, ctx_s2, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.64,
+            )
+            self.assertIsNotNone(it_s2, n_s2)
+
+            # 4) DOWN side sign symmetry: positive perp/xex (+0.83/+0.90) is adverse for DOWN (s=-1) -> blocked!
+            ctx_dn_block = _make_ctx(now_ms=now_ms, up_bid=0.38, up_ask=0.40, perp_lead_bps=0.83, xex_lead_bps=0.90)
+            it_dn, n_dn = evaluate_v5e_entry(
+                cfg, ctx_dn_block, now_ms, market_fill_count=0, market_risk_usd=0.0, slot_risk_usd=0.0,
+                unsettled_risk_usd=0.0, cum_realized_pnl=0.0, p_up=0.36,
+            )
+            self.assertIsNone(it_dn)
+            self.assertIn("DN 双外盘共振逆向", n_dn)
+
+        # 5) chase_top in evaluate_v5e_cancel also blocks chasing higher while dual external venues reversed!
+        p_base = compute_v5e_p_up(_make_ctx(now_ms=now_ms, spot_mid=50_050.0), now_ms)
+        assert p_base is not None
+        ord_up = {
+            "slug": "btc-updown-15m-1700000100", "side": "up", "price": 0.60, "placed_bid": 0.59, "shares": 2.5,
+            "created_ms": now_ms - 500, "model_p_at_place": p_base,
+            "ctx_place_json": json.dumps({"p_spot": p_base, "spot_mid": 50_050.0, "perp_lead": -0.55, "xex": -0.55}),
+        }
+        ctx_chase_blk = _make_ctx(
+            now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.64,
+            perp_lead_bps=-0.65, xex_lead_bps=-0.65,
+        )
+        sig_blk = evaluate_v5e_cancel(ord_up, ctx_chase_blk, now_ms, 0.64, is_book_event=True)
+        self.assertIsNone(sig_blk)
+
+        ctx_chase_ok = _make_ctx(
+            now_ms=now_ms, spot_mid=50_050.0, up_bid=0.61, up_ask=0.64,
+            perp_lead_bps=-0.50, xex_lead_bps=-0.50,
+        )
+        sig_ok = evaluate_v5e_cancel(ord_up, ctx_chase_ok, now_ms, 0.64, is_book_event=True)
+        self.assertIsNotNone(sig_ok)
+        assert sig_ok is not None
+        self.assertEqual(sig_ok.source, "chase_top")
+
 
 if __name__ == "__main__":
     unittest.main()
